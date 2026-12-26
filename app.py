@@ -101,7 +101,6 @@ default_firms = [
     "Custom / New Firm...",
 ]
 
-# Also include any existing folders inside Vault/Firms
 existing_firms_dir = vault_root / "Firms"
 if existing_firms_dir.exists():
     for d in sorted(existing_firms_dir.iterdir()):
@@ -118,15 +117,22 @@ firm_rules = load_firm_rules(firm_dir)
 st.sidebar.caption(f"Folder: `{firm_dir}`")
 
 st.sidebar.divider()
-st.sidebar.header("2) Smart OCR Fallback (Zero-Charge Guard)")
+st.sidebar.header("2) Smart OCR & AI Keys")
 st.sidebar.caption(
-    "Excel, CSV, GST JSON & clear PDFs run locally (0 AI tokens). "
-    "AI keys are used ONLY for scanned PDFs/photos."
+    "Pehle Python / Local OCR (0 AI tokens) try hota hai. "
+    "Na hone par hi Gemini/OpenRouter AI use hota hai."
 )
 
+default_gemini = os.getenv("GEMINI_API_KEY", "")
+try:
+    if not default_gemini and "GEMINI_API_KEY" in st.secrets:
+        default_gemini = st.secrets["GEMINI_API_KEY"]
+except Exception:
+    pass
+
 gemini_key = st.sidebar.text_input(
-    "Gemini API Key (Optional - Free Tier)",
-    value=os.getenv("GEMINI_API_KEY", ""),
+    "Gemini API Key (Free Tier Fallback)",
+    value=default_gemini,
     type="password",
 )
 openrouter_key = st.sidebar.text_input(
@@ -140,7 +146,7 @@ openrouter_model = st.sidebar.text_input(
 )
 use_local_tesseract = st.sidebar.checkbox(
     "Use Local Tesseract OCR fallback (offline, if installed)",
-    value=False,
+    value=True,
 )
 
 # ---------------------------------------------------------------------------
@@ -168,8 +174,6 @@ def strip_json_fences(text: str) -> str:
 def parse_gstr2b_json(raw_bytes: bytes) -> pd.DataFrame:
     data = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
     rows = []
-
-    # Standard GST portal GSTR-2B structure: data.docdata.b2b
     b2b = (
         data.get("data", {}).get("docdata", {}).get("b2b", [])
         if isinstance(data, dict)
@@ -205,13 +209,39 @@ def parse_gstr2b_json(raw_bytes: bytes) -> pd.DataFrame:
                     "amount": round(val if val else taxable + igst + cgst + sgst + cess, 2),
                 })
         return pd.DataFrame(rows)
-
-    # Generic JSON list of records
     if isinstance(data, list):
         return pd.DataFrame(data)
     if isinstance(data, dict):
         return pd.json_normalize(data)
     return pd.DataFrame()
+
+
+def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
+    import pytesseract
+    from PIL import Image
+
+    texts = []
+    if is_pdf:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page in pdf.pages:
+                img = page.to_image(resolution=200).original
+                texts.append(pytesseract.image_to_string(img))
+    else:
+        img = Image.open(io.BytesIO(file_bytes))
+        texts.append(pytesseract.image_to_string(img))
+
+    rows = []
+    for block in texts:
+        for line in block.splitlines():
+            line = norm_text(line)
+            if line:
+                parts = [p.strip() for p in re.split(r"\s{2,}|\t|\s\|\s", line) if p.strip()]
+                rows.append(parts)
+    if not rows:
+        raise ValueError("Tesseract extracted no readable text.")
+    w = max(len(r) for r in rows)
+    padded = [r + [""] * (w - len(r)) for r in rows]
+    return pd.DataFrame(padded, columns=[f"col_{i+1}" for i in range(w)])
 
 
 def ocr_with_gemini(file_bytes: bytes, mime_type: str, api_key: str) -> pd.DataFrame:
@@ -276,39 +306,21 @@ def ocr_with_openrouter(file_bytes: bytes, mime_type: str, api_key: str, model_i
     return pd.DataFrame(rows)
 
 
-def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
-    import pytesseract
-    from PIL import Image
-
-    texts = []
-    if is_pdf:
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                img = page.to_image(resolution=200).original
-                texts.append(pytesseract.image_to_string(img))
-    else:
-        img = Image.open(io.BytesIO(file_bytes))
-        texts.append(pytesseract.image_to_string(img))
-
-    rows = []
-    for block in texts:
-        for line in block.splitlines():
-            line = norm_text(line)
-            if line:
-                parts = [p.strip() for p in re.split(r"\s{2,}|\t|\s\|\s", line) if p.strip()]
-                rows.append(parts)
-    if not rows:
-        raise ValueError("Tesseract extracted no readable text.")
-    w = max(len(r) for r in rows)
-    padded = [r + [""] * (w - len(r)) for r in rows]
-    return pd.DataFrame(padded, columns=[f"col_{i+1}" for i in range(w)])
-
-
 def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple[pd.DataFrame, str]:
+    """PRIORITY: 1) Local Tesseract OCR (0 AI tokens) -> 2) Gemini AI -> 3) OpenRouter AI"""
     errors = []
+
+    if use_local_tesseract:
+        try:
+            df = ocr_with_local_tesseract(file_bytes, is_pdf=is_pdf)
+            if len(df) >= 2:
+                return df, "local-tesseract-ocr (0 AI tokens)"
+        except Exception as exc:
+            errors.append(f"Tesseract: {exc}")
+
     if gemini_key.strip():
         try:
-            return ocr_with_gemini(file_bytes, mime_type, gemini_key.strip()), "ai-ocr-gemini (free-tier)"
+            return ocr_with_gemini(file_bytes, mime_type, gemini_key.strip()), "ai-ocr-gemini (fallback)"
         except Exception as exc:
             errors.append(f"Gemini: {exc}")
 
@@ -318,18 +330,13 @@ def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple
         except Exception as exc:
             errors.append(f"OpenRouter: {exc}")
 
-    if use_local_tesseract:
-        try:
-            return ocr_with_local_tesseract(file_bytes, is_pdf=is_pdf), "local-tesseract-ocr (offline)"
-        except Exception as exc:
-            errors.append(f"Tesseract: {exc}")
-
-    msg = "Scanned/photo file detected, but no OCR engine succeeded.\n"
-    msg += "\n".join(errors) if errors else "Add a free Gemini Key, OpenRouter Key, or enable local Tesseract OCR in the sidebar."
+    msg = "Scanned/photo file detected, lekin Local OCR aur AI dono fail ho gaye.\n"
+    msg += "\n".join(errors) if errors else "Sidebar mein Gemini API Key daalein."
     raise RuntimeError(msg)
 
 
 def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
+    """PRIORITY: Local Python parsing first -> Local OCR -> AI OCR only if needed."""
     name = filename.lower()
     if name.endswith(".json"):
         return parse_gstr2b_json(raw_bytes), "json-local (0 AI)"
@@ -341,7 +348,7 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
         mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
         return ocr_fallback_chain(raw_bytes, mime_type=mime, is_pdf=False)
 
-    # PDF: try local pdfplumber first (0 AI tokens)
+    # Clear PDF -> Python pdfplumber (0 AI tokens)
     rows = []
     with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
         for page in pdf.pages:
@@ -375,6 +382,65 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
     return ocr_fallback_chain(raw_bytes, mime_type="application/pdf", is_pdf=True)
 
 
+def run_gemini_assistant(uploaded_files: list, parsed_summaries: list[str], user_prompt: str, api_key: str, rules: dict) -> tuple[str, list[pd.DataFrame]]:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    contents = []
+
+    system_ctx = (
+        f"You are TaxOne Pro v2, an expert Indian accounting, GST, TDS, and Excel assistant.\n"
+        f"Active Firm: {selected_firm}\n"
+        f"Firm Notes: {rules.get('notes', '')}\n"
+        f"Firm Custom Rules: {rules.get('custom_rules', [])}\n"
+        "Answer clearly in the user's language (Hindi/Hinglish/English). "
+        "Whenever the user asks for a list, summary, extracted data, reconciliation, or table, "
+        "include a clean Markdown table so the user can download it as Excel."
+    )
+    contents.append(system_ctx)
+
+    for idx, uf in enumerate(uploaded_files):
+        name = uf.name.lower()
+        raw = uf.getvalue()
+        local_text = parsed_summaries[idx] if idx < len(parsed_summaries) else ""
+        if local_text:
+            contents.append(f"[Python/OCR Extracted Data from {uf.name}]\n{local_text[:120000]}")
+        elif name.endswith(".pdf"):
+            contents.append(types.Part.from_bytes(data=raw, mime_type="application/pdf"))
+            contents.append(f"[Attached PDF: {uf.name}]")
+        elif name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
+            contents.append(types.Part.from_bytes(data=raw, mime_type=mime))
+            contents.append(f"[Attached Image: {uf.name}]")
+
+    contents.append(f"User Instruction: {user_prompt}")
+
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=contents,
+    )
+    answer_text = resp.text or "No response received."
+
+    tables = []
+    md_blocks = re.findall(r"(?:\|[^\n]+\|\n)+", answer_text)
+    for blk in md_blocks:
+        lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip().startswith("|")]
+        if len(lines) >= 3:
+            rows = []
+            for ln in lines:
+                cells = [c.strip() for c in ln.strip("|").split("|")]
+                if all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells):
+                    continue
+                rows.append(cells)
+            if len(rows) >= 2:
+                width = max(len(r) for r in rows)
+                padded = [r + [""] * (width - len(r)) for r in rows]
+                tables.append(pd.DataFrame(padded[1:], columns=padded[0]))
+
+    return answer_text, tables
+
+
 def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
     c = (cmd or "").lower().strip()
     if any(k in c for k in ["bank", "stmt", "statement", "passbook"]):
@@ -394,6 +460,17 @@ def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
     if "challan" in cols:
         return "Challan Reconciliation"
     return "Party Ledger Reconciliation"
+
+
+def is_reco_intent(prompt: str, num_files: int) -> bool:
+    """Auto-detect if user wants Python 2-file matching/reconciliation."""
+    if num_files != 2:
+        return False
+    p = (prompt or "").lower()
+    if not p.strip():
+        return True
+    reco_words = ["match", "reco", "reconcile", "compare", "diff", "mismatch", "milao", "milan", "compare karo", "check"]
+    return any(w in p for w in reco_words)
 
 
 def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
@@ -422,7 +499,6 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
     )
     out["party"] = df[c_party].astype(str).map(norm_text) if c_party else ""
 
-    # Apply firm-remembered party aliases
     aliases = {norm_text(k).lower(): norm_text(v) for k, v in (rules.get("party_aliases") or {}).items()}
     if aliases:
         out["party"] = out["party"].map(lambda p: aliases.get(p.lower(), p))
@@ -447,7 +523,6 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
             )
         )
 
-    # Apply firm-remembered cutoff date if set
     cutoff_str = (rules.get("cutoff_date") or "").strip()
     if cutoff_str:
         cutoff_dt = pd.to_datetime(cutoff_str, errors="coerce", dayfirst=True)
@@ -543,7 +618,7 @@ def run_reconciliation(
         {"Item": "Date Range", "Value": date_range},
         {"Item": "Applied Cutoff Date", "Value": firm_rules.get("cutoff_date") or "None"},
         {"Item": "Applied Custom Rules", "Value": len(firm_rules.get("custom_rules", []))},
-        {"Item": "Basis", "Value": "Firm rules.json + Auto key (Party+Ref / Ref / Date+Amount)"},
+        {"Item": "Basis", "Value": "Python First (0 AI if local) + Firm rules.json"},
         {"Item": "Total A", "Value": round(float(a["amount"].sum()), 2)},
         {"Item": "Total B", "Value": round(float(b["amount"].sum()), 2)},
         {"Item": "Net Diff (A - B)", "Value": net_diff},
@@ -554,7 +629,7 @@ def run_reconciliation(
     ])
 
     st.success(
-        f"Mode: **{reco_mode}** | A: `{mode_a}` | B: `{mode_b}` | Net Diff: **{net_diff:,.2f}**"
+        f"Auto Mode: **{reco_mode}** | A: `{mode_a}` | B: `{mode_b}` | Net Diff: **{net_diff:,.2f}**"
     )
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
@@ -607,14 +682,130 @@ def run_reconciliation(
 st.title("TaxOne Pro v2 — Folder AI Accountant")
 st.caption(
     f"Active Firm: **{selected_firm}** | "
-    "Per-firm `rules.json` memory + Auto Folder Scanner + Zero-AI Local Parsing + Multi-AI OCR Fallback"
+    "Pehle Python/Local OCR (0 AI) → Na ho tabhi AI Fallback"
 )
 
-main_tab_folder, main_tab_upload, main_tab_memory = st.tabs([
+main_tab_ai, main_tab_folder, main_tab_upload, main_tab_memory = st.tabs([
+    "💬 Smart Assistant (Auto Python/OCR + AI)",
     "📁 Auto Folder Scan & Run",
-    "⬆️ Direct File Upload",
+    "⬆️ Quick Reco (2 Files)",
     "🧠 Firm Memory (rules.json)",
 ])
+
+with main_tab_ai:
+    st.subheader("Smart Assistant — Pehle Python/OCR, Phir AI")
+    st.caption(
+        "1 ya 2+ files daalein aur jo karna hai likhein. "
+        "Do files matching ke liye ye khud Python se pehle match karega (0 AI tokens)."
+    )
+
+    ai_files = st.file_uploader(
+        "Files upload karein (PDF, Excel, CSV, JSON, Photo) — 1 ya zyada",
+        type=["pdf", "xlsx", "xls", "csv", "json", "png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="ai_files",
+    )
+
+    ai_prompt = st.text_area(
+        "Kya karna hai? (Hindi ya English mein likhein — 2 files ke liye khali bhi chhod sakte hain)",
+        placeholder=(
+            "Example:\n"
+            "- Dono files match karo aur mismatch nikalo (Python pehle chalega)\n"
+            "- Is PDF se saare bill no, date, party aur GST nikalo\n"
+            "- Is file mein 'Shakti' party ke saare entries ka total batao"
+        ),
+        height=120,
+        key="ai_prompt",
+    )
+
+    if st.button("🚀 Run (Auto Python/OCR → AI)", type="primary", use_container_width=True):
+        files_list = ai_files or []
+        prompt_text = ai_prompt.strip()
+
+        # Case 1: 2 files & match/reco intent -> Auto Python Reconciliation FIRST (0 AI if readable)
+        if len(files_list) == 2 and is_reco_intent(prompt_text, len(files_list)):
+            with st.spinner("Auto-detecting both files & running Python/OCR first (0 AI tokens if possible)..."):
+                try:
+                    run_reconciliation(
+                        files_list[0].name,
+                        files_list[0].getvalue(),
+                        files_list[1].name,
+                        files_list[1].getvalue(),
+                        prompt_text,
+                    )
+                except Exception as py_exc:
+                    st.warning(f"Local Python matching nahi ho payi ({py_exc}). Ab Gemini AI try kar raha hai...")
+                    if gemini_key.strip():
+                        try:
+                            ans_text, extracted_tables = run_gemini_assistant(
+                                files_list, ["", ""], prompt_text or "Compare both files and list mismatches.", gemini_key.strip(), firm_rules
+                            )
+                            st.markdown(ans_text)
+                            if extracted_tables:
+                                buf = io.BytesIO()
+                                with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                                    for idx, df_t in enumerate(extracted_tables, 1):
+                                        df_t.to_excel(writer, sheet_name=f"Table_{idx}", index=False)
+                                    style_workbook(writer)
+                                stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                                st.download_button(
+                                    "📥 Download AI Excel Result",
+                                    data=buf.getvalue(),
+                                    file_name=f"{safe_name(selected_firm)}_AI_Reco_{stamp}.xlsx",
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    use_container_width=True,
+                                )
+                        except Exception as ai_exc:
+                            st.error(f"AI Error: {ai_exc}")
+                    else:
+                        st.error("Sidebar mein Gemini API Key daalein taaki fallback AI chal sake.")
+
+        # Case 2: Any other prompt -> Extract locally via Python/OCR first, then pass to AI
+        else:
+            if not prompt_text:
+                st.warning("Neeche box mein likhein ki kya karna hai.")
+            elif not gemini_key.strip():
+                st.error("Is sawaal ke liye sidebar mein apni **Gemini API Key** daalein.")
+            else:
+                with st.spinner("Pehle Python/Local OCR se file padhi ja rahi hai, phir AI jawab dega..."):
+                    try:
+                        parsed_texts = []
+                        engines_used = []
+                        for uf in files_list:
+                            try:
+                                df_local, eng = load_bytes_file(uf.name, uf.getvalue())
+                                parsed_texts.append(df_local.to_csv(index=False))
+                                engines_used.append(f"{uf.name} → `{eng}`")
+                            except Exception:
+                                parsed_texts.append("")
+                                engines_used.append(f"{uf.name} → `direct-to-gemini-ai`")
+
+                        if engines_used:
+                            st.caption("Readers used: " + " | ".join(engines_used))
+
+                        ans_text, extracted_tables = run_gemini_assistant(
+                            files_list, parsed_texts, prompt_text, gemini_key.strip(), firm_rules
+                        )
+                        st.markdown("### Jawab / Result")
+                        st.markdown(ans_text)
+
+                        if extracted_tables:
+                            buf = io.BytesIO()
+                            with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                                for idx, df_t in enumerate(extracted_tables, 1):
+                                    df_t.to_excel(writer, sheet_name=f"Table_{idx}", index=False)
+                                style_workbook(writer)
+                            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                            out_name = f"{safe_name(selected_firm)}_AI_Result_{stamp}.xlsx"
+                            st.download_button(
+                                f"📥 Download Excel ({out_name})",
+                                data=buf.getvalue(),
+                                file_name=out_name,
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True,
+                            )
+                    except Exception as exc:
+                        st.error(f"Error: {exc}")
 
 with main_tab_folder:
     st.subheader("Folder Auto-Scanner")
@@ -652,7 +843,7 @@ with main_tab_folder:
     else:
         st.info(
             "Kam se kam 2 files is firm ke subfolders (`01_Books`, `02_GSTR_2B`, `03_Bank`, `04_Challans`) "
-            "mein daal dein, ya 'Direct File Upload' tab use karein."
+            "mein daal dein, ya 'Smart Assistant' tab use karein."
         )
 
 with main_tab_upload:
