@@ -1,7 +1,9 @@
+import base64
 import io
 import json
 import os
 import re
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -12,10 +14,51 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 st.set_page_config(
-    page_title="TaxOne Pro v2 — Folder AI Accountant & Smart OCR",
+    page_title="TaxOne Pro v2 — Folder AI Accountant & Universal AI",
     page_icon="📊",
     layout="wide",
 )
+
+# ---------------------------------------------------------------------------
+# Universal AI Provider Presets (OpenAI-Compatible Endpoints)
+# ---------------------------------------------------------------------------
+AI_PROVIDERS = {
+    "Google Gemini (AI Studio)": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-3.5-flash-lite",
+        "env_key": "GEMINI_API_KEY",
+    },
+    "OpenAI (ChatGPT)": {
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "env_key": "OPENAI_API_KEY",
+    },
+    "Z.AI (GLM)": {
+        "base_url": "https://api.z.ai/api/paas/v4",
+        "default_model": "glm-5.3-flash",
+        "env_key": "ZAI_API_KEY",
+    },
+    "OpenRouter (All-in-One)": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "google/gemini-2.0-flash-exp:free",
+        "env_key": "OPENROUTER_API_KEY",
+    },
+    "Groq (Fast Free Tier)": {
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+        "env_key": "GROQ_API_KEY",
+    },
+    "DeepSeek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "env_key": "DEEPSEEK_API_KEY",
+    },
+    "Custom / Local LM (Any OpenAI-Compatible)": {
+        "base_url": "http://localhost:1234/v1",
+        "default_model": "",
+        "env_key": "CUSTOM_AI_API_KEY",
+    },
+}
 
 # ---------------------------------------------------------------------------
 # Folder / Memory Helpers (Per-Firm rules.json)
@@ -83,7 +126,7 @@ def list_files_in_subfolder(folder: Path) -> list[Path]:
 
 
 # ---------------------------------------------------------------------------
-# Sidebar: Vault Path, Firm Selection & Multi-AI Keys + Custom Model IDs
+# Sidebar: Vault Path, Firm Selection & Universal AI Selector
 # ---------------------------------------------------------------------------
 st.sidebar.header("1) Vault Folder & Firm")
 vault_path_str = st.sidebar.text_input(
@@ -113,50 +156,149 @@ if selected_firm == "Custom / New Firm...":
 
 firm_dir = ensure_firm_folders(vault_root, selected_firm)
 firm_rules = load_firm_rules(firm_dir)
-
 st.sidebar.caption(f"Folder: `{firm_dir}`")
 
 st.sidebar.divider()
-st.sidebar.header("2) Smart OCR & AI Keys")
+st.sidebar.header("2) Universal AI & Model Selector")
 st.sidebar.caption(
     "Pehle Python / Local OCR (0 AI tokens) try hota hai. "
-    "Na hone par hi Gemini/OpenRouter AI use hota hai."
+    "Na hone par hi neeche chuna hua AI use hota hai."
 )
 
-default_gemini = os.getenv("GEMINI_API_KEY", "")
+provider_name = st.sidebar.selectbox("AI Provider Chunein", list(AI_PROVIDERS.keys()), index=0)
+provider_cfg = AI_PROVIDERS[provider_name]
+
+default_key = os.getenv(provider_cfg["env_key"], "")
 try:
-    if not default_gemini and "GEMINI_API_KEY" in st.secrets:
-        default_gemini = st.secrets["GEMINI_API_KEY"]
+    if not default_key and provider_cfg["env_key"] in st.secrets:
+        default_key = st.secrets[provider_cfg["env_key"]]
 except Exception:
     pass
 
-gemini_key = st.sidebar.text_input(
-    "Gemini API Key (Free Tier Fallback)",
-    value=default_gemini,
+ai_api_key = st.sidebar.text_input(
+    f"{provider_name} API Key",
+    value=default_key,
     type="password",
-)
-gemini_model = st.sidebar.text_input(
-    "Gemini Model ID",
-    value=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-    help="Example: gemini-3.5-flash-lite, gemini-2.5-flash, gemini-2.5-pro",
 )
 
-st.sidebar.markdown("---")
-openrouter_key = st.sidebar.text_input(
-    "OpenRouter API Key (Optional Fallback)",
-    value=os.getenv("OPENROUTER_API_KEY", ""),
-    type="password",
-)
-openrouter_model = st.sidebar.text_input(
-    "OpenRouter Model ID",
-    value=os.getenv("OPENROUTER_MODEL", "google/gemini-2.0-flash-exp:free"),
-    help="OpenRouter par jo bhi free ya paid model chahiye uska ID yahan likhein.",
-)
+ai_base_url = st.sidebar.text_input(
+    "Base URL (auto-filled; Custom ke liye badlein)",
+    value=provider_cfg["base_url"],
+).strip().rstrip("/")
+
+models_state_key = f"models_list_{provider_name}"
+if models_state_key not in st.session_state:
+    st.session_state[models_state_key] = (
+        [provider_cfg["default_model"]] if provider_cfg["default_model"] else []
+    )
+
+if st.sidebar.button("🔄 Load Available Models", use_container_width=True):
+    if not ai_api_key.strip() and "localhost" not in ai_base_url:
+        st.sidebar.warning("Pehle upar API Key daalein.")
+    else:
+        try:
+            loaded = []
+            # If Google Gemini, native SDK list works cleanly as fallback too
+            if provider_name == "Google Gemini (AI Studio)":
+                try:
+                    from google import genai
+                    client = genai.Client(api_key=ai_api_key.strip())
+                    for m in client.models.list():
+                        mname = getattr(m, "name", "")
+                        if mname.startswith("models/"):
+                            mname = mname.replace("models/", "", 1)
+                        if mname:
+                            loaded.append(mname)
+                except Exception:
+                    pass
+
+            if not loaded:
+                req = urllib.request.Request(
+                    f"{ai_base_url}/models",
+                    headers={
+                        "Authorization": f"Bearer {ai_api_key.strip()}" if ai_api_key.strip() else "",
+                        "Content-Type": "application/json",
+                    },
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                data_list = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+                for item in data_list:
+                    mid = item.get("id", "") if isinstance(item, dict) else str(item)
+                    if mid:
+                        loaded.append(mid)
+
+            if loaded:
+                st.session_state[models_state_key] = sorted(set(loaded))
+                st.sidebar.success(f"{len(st.session_state[models_state_key])} models loaded!")
+            else:
+                st.sidebar.warning("Koi model list nahi mili. Neeche 'Custom Model ID' mein naam likhein.")
+        except Exception as exc:
+            st.sidebar.error(f"Models load nahi hue: {exc}")
+
+model_options = list(st.session_state[models_state_key]) + ["Custom (neeche likhein)..."]
+selected_model_opt = st.sidebar.selectbox("Model Chunein (Light / Flash / Pro)", model_options, index=0)
+
+if selected_model_opt == "Custom (neeche likhein)...":
+    active_model_id = st.sidebar.text_input(
+        "Custom Model ID",
+        value=provider_cfg["default_model"],
+        placeholder="e.g. gpt-4o-mini / gemini-3.5-flash-lite / glm-5.3",
+    ).strip()
+else:
+    active_model_id = selected_model_opt.strip()
 
 use_local_tesseract = st.sidebar.checkbox(
     "Use Local Tesseract OCR fallback (offline, if installed)",
     value=True,
 )
+
+
+# ---------------------------------------------------------------------------
+# Universal OpenAI-Compatible API Helper
+# ---------------------------------------------------------------------------
+def call_openai_compatible_chat(
+    messages: list[dict],
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    temperature: float = 0.2,
+    timeout: int = 90,
+) -> str:
+    if not model_id:
+        raise ValueError("Koi Model ID chuna nahi hai. Sidebar se model select karein ya 'Custom Model ID' likhein.")
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://localhost",
+        "X-Title": "TaxOne Pro v2",
+    }
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    payload_dict = {
+        "model": model_id,
+        "messages": messages,
+    }
+    # Some providers (e.g., Z.AI OpenAI compat) accept temperature in (0, 1]
+    if temperature is not None:
+        payload_dict["temperature"] = temperature
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload_dict).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    return body["choices"][0]["message"]["content"] or ""
+
+
+def strip_json_fences(text: str) -> str:
+    text = (text or "").strip()
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -178,17 +320,7 @@ def parse_num(val) -> float:
     return float(m.group(0)) if m else 0.0
 
 
-def strip_json_fences(text: str) -> str:
-    text = (text or "").strip()
-    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-
-
 def smart_read_excel(raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFrame, str]:
-    """
-    Automatically picks the best sheet in multi-sheet Excel files (skips 'Read me'
-    and picks 'B2B' or any sheet named in the prompt) and detects multi-row/offset headers
-    like GSTR-2B rows 4-6.
-    """
     xls = pd.ExcelFile(io.BytesIO(raw_bytes))
     sheets = xls.sheet_names
     p = (prompt_text or "").lower()
@@ -344,65 +476,42 @@ def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
     return pd.DataFrame(padded, columns=[f"col_{i+1}" for i in range(w)])
 
 
-def ocr_with_gemini(file_bytes: bytes, mime_type: str, api_key: str, model_id: str) -> pd.DataFrame:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
+def ocr_with_universal_ai(file_bytes: bytes, mime_type: str) -> pd.DataFrame:
     prompt = (
         "Extract ALL transaction rows from this accounting document (ledger, invoice, "
         "challan, GSTR-2B, or bank statement) as a JSON array of objects with keys: "
         "date, ref_no, party, debit, credit, amount, gstin. "
         "Use empty string if missing. Return ONLY valid JSON."
     )
-    resp = client.models.generate_content(
-        model=model_id.strip() or "gemini-3.5-flash-lite",
-        contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
-    )
-    rows = json.loads(strip_json_fences(resp.text))
-    if not isinstance(rows, list):
-        raise ValueError("Gemini OCR did not return a JSON list.")
-    return pd.DataFrame(rows)
-
-
-def ocr_with_openrouter(file_bytes: bytes, mime_type: str, api_key: str, model_id: str) -> pd.DataFrame:
-    import base64
-    import urllib.request
-
     b64 = base64.b64encode(file_bytes).decode("utf-8")
     data_url = f"data:{mime_type};base64,{b64}"
-    prompt = (
-        "Extract ALL transaction rows from this document as a JSON array of objects with keys: "
-        "date, ref_no, party, debit, credit, amount, gstin. Return ONLY valid JSON."
-    )
-    content = [{"type": "text", "text": prompt}]
-    if mime_type.startswith("image/"):
-        content.append({"type": "image_url", "image_url": {"url": data_url}})
+
+    if provider_name == "Google Gemini (AI Studio)":
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=ai_api_key.strip())
+        resp = client.models.generate_content(
+            model=active_model_id,
+            contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
+        )
+        rows = json.loads(strip_json_fences(resp.text))
     else:
-        content.append({"type": "file", "file": {"filename": "doc.pdf", "file_data": data_url}})
+        content = [{"type": "text", "text": prompt}]
+        if mime_type.startswith("image/"):
+            content.append({"type": "image_url", "image_url": {"url": data_url}})
+        else:
+            content.append({"type": "file", "file": {"filename": "doc.pdf", "file_data": data_url}})
+        raw_out = call_openai_compatible_chat(
+            messages=[{"role": "user", "content": content}],
+            base_url=ai_base_url,
+            api_key=ai_api_key,
+            model_id=active_model_id,
+            temperature=0.1,
+        )
+        rows = json.loads(strip_json_fences(raw_out))
 
-    payload = json.dumps({
-        "model": model_id.strip() or "google/gemini-2.0-flash-exp:free",
-        "messages": [{"role": "user", "content": content}],
-        "temperature": 0,
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://localhost",
-            "X-Title": "TaxOne Pro v2 Python OCR",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    rows = json.loads(strip_json_fences(body["choices"][0]["message"]["content"]))
     if not isinstance(rows, list):
-        raise ValueError("OpenRouter OCR did not return a JSON list.")
+        raise ValueError("AI OCR did not return a JSON list.")
     return pd.DataFrame(rows)
 
 
@@ -416,22 +525,14 @@ def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple
         except Exception as exc:
             errors.append(f"Tesseract: {exc}")
 
-    if gemini_key.strip():
+    if ai_api_key.strip() or "localhost" in ai_base_url:
         try:
-            m_id = gemini_model.strip() or "gemini-3.5-flash-lite"
-            return ocr_with_gemini(file_bytes, mime_type, gemini_key.strip(), m_id), f"ai-ocr-gemini ({m_id})"
+            return ocr_with_universal_ai(file_bytes, mime_type), f"ai-ocr ({provider_name} / {active_model_id})"
         except Exception as exc:
-            errors.append(f"Gemini: {exc}")
-
-    if openrouter_key.strip():
-        try:
-            m_id = openrouter_model.strip() or "google/gemini-2.0-flash-exp:free"
-            return ocr_with_openrouter(file_bytes, mime_type, openrouter_key.strip(), m_id), f"ai-ocr-openrouter ({m_id})"
-        except Exception as exc:
-            errors.append(f"OpenRouter: {exc}")
+            errors.append(f"{provider_name}: {exc}")
 
     msg = "Scanned/photo file detected, lekin Local OCR aur AI dono fail ho gaye.\n"
-    msg += "\n".join(errors) if errors else "Sidebar mein Gemini ya OpenRouter API Key daalein."
+    msg += "\n".join(errors) if errors else "Sidebar mein API Key daalein aur Model chunein."
     raise RuntimeError(msg)
 
 
@@ -478,6 +579,74 @@ def load_bytes_file(filename: str, raw_bytes: bytes, prompt_text: str = "") -> t
         return pd.DataFrame(padded[1:], columns=uniq_header), "pdf-text-local (0 AI)"
 
     return ocr_fallback_chain(raw_bytes, mime_type="application/pdf", is_pdf=True)
+
+
+def extract_markdown_tables(answer_text: str) -> list[pd.DataFrame]:
+    tables = []
+    md_blocks = re.findall(r"(?:\|[^\n]+\|\n)+", answer_text)
+    for blk in md_blocks:
+        lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip().startswith("|")]
+        if len(lines) >= 3:
+            rows = []
+            for ln in lines:
+                cells = [c.strip() for c in ln.strip("|").split("|")]
+                if all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells):
+                    continue
+                rows.append(cells)
+            if len(rows) >= 2:
+                width = max(len(r) for r in rows)
+                padded = [r + [""] * (width - len(r)) for r in rows]
+                tables.append(pd.DataFrame(padded[1:], columns=padded[0]))
+    return tables
+
+
+def call_universal_assistant(
+    uploaded_files: list,
+    parsed_summaries: list[str],
+    user_prompt: str,
+    rules: dict,
+) -> tuple[str, list[pd.DataFrame], str]:
+    if not ai_api_key.strip() and "localhost" not in ai_base_url:
+        raise RuntimeError(f"Sidebar mein apni **{provider_name} API Key** daalein.")
+
+    system_ctx = (
+        "You are TaxOne Pro v2, an expert Indian Accounting, GST, TDS, and Reconciliation AI Assistant.\n"
+        "Your job is to understand any accounting file(s) and execute the user's instruction accurately in one shot.\n\n"
+        "CORE RULES:\n"
+        "1. MULTI-SHEET EXCEL & HEADER DETECTION:\n"
+        "   - Never assume the first sheet contains the data. Ignore 'Read me' or instruction sheets.\n"
+        "   - If the user mentions a sheet or section (e.g., B2B, B2BA, CDNR, Bank, Purchase), target that exact sheet.\n"
+        "   - For GSTR-2B Excel files, skip title rows and use the real headers (GSTIN, Trade/Legal name, Invoice No, Date, Value, Taxable, IGST, CGST, SGST, Cess).\n"
+        "2. AUTOMATIC TASK DETECTION:\n"
+        "   - Single File: Group by Party Name for 'party wise', 'summary', 'list', or 'total', sum numeric columns, count invoices, and add a GRAND TOTAL row.\n"
+        "   - Two or More Files: Reconcile by Invoice/Ref No + Party + Date + Amount and separate into Party Summary, Matched, Mismatch, Only in A, Only in B.\n"
+        "3. OUTPUT FORMAT:\n"
+        "   - Respond in the user's language (Hindi/Hinglish/English).\n"
+        "   - Always provide clean Markdown tables so they can be downloaded as Excel.\n"
+        "   - Never invent numbers; state clearly if any sheet or column is missing.\n\n"
+        f"Active Firm: {selected_firm}\n"
+        f"Firm Notes: {rules.get('notes', '')}\n"
+        f"Firm Custom Rules: {rules.get('custom_rules', [])}\n"
+    )
+
+    user_parts = []
+    for idx, uf in enumerate(uploaded_files):
+        local_text = parsed_summaries[idx] if idx < len(parsed_summaries) else ""
+        if local_text:
+            user_parts.append(f"[Python/OCR Extracted Data from {uf.name}]\n{local_text[:100000]}")
+    user_parts.append(f"User Instruction: {user_prompt}")
+
+    ans_text = call_openai_compatible_chat(
+        messages=[
+            {"role": "system", "content": system_ctx},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+        base_url=ai_base_url,
+        api_key=ai_api_key,
+        model_id=active_model_id,
+        temperature=0.2,
+    )
+    return ans_text or "No response received.", extract_markdown_tables(ans_text), f"{provider_name} / {active_model_id}"
 
 
 def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text: str, rules: dict) -> bool:
@@ -547,170 +716,6 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
         use_container_width=True,
     )
     return True
-
-
-def run_gemini_assistant(
-    uploaded_files: list,
-    parsed_summaries: list[str],
-    user_prompt: str,
-    api_key: str,
-    model_id: str,
-    rules: dict,
-) -> tuple[str, list[pd.DataFrame]]:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
-    contents = []
-
-    system_ctx = (
-        "You are TaxOne Pro v2, an expert Indian Accounting, GST, TDS, and Reconciliation AI Assistant.\n"
-        "Your job is to understand any accounting file(s) and execute the user's instruction accurately in one shot.\n\n"
-        "CORE RULES:\n"
-        "1. MULTI-SHEET EXCEL & HEADER DETECTION:\n"
-        "   - Never assume the first sheet contains the data. Ignore 'Read me' or instruction sheets.\n"
-        "   - If the user mentions a sheet or section (e.g., B2B, B2BA, CDNR, Bank, Purchase), target that exact sheet.\n"
-        "   - For GSTR-2B Excel files, skip title rows and use the real headers (GSTIN, Trade/Legal name, Invoice No, Date, Value, Taxable, IGST, CGST, SGST, Cess).\n"
-        "2. AUTOMATIC TASK DETECTION:\n"
-        "   - Single File: Group by Party Name for 'party wise', 'summary', 'list', or 'total', sum numeric columns, count invoices, and add a GRAND TOTAL row.\n"
-        "   - Two or More Files: Reconcile by Invoice/Ref No + Party + Date + Amount and separate into Party Summary, Matched, Mismatch, Only in A, Only in B.\n"
-        "3. OUTPUT FORMAT:\n"
-        "   - Respond in the user's language (Hindi/Hinglish/English).\n"
-        "   - Always provide clean Markdown tables so they can be downloaded as Excel.\n"
-        "   - Never invent numbers; state clearly if any sheet or column is missing.\n\n"
-        f"Active Firm: {selected_firm}\n"
-        f"Firm Notes: {rules.get('notes', '')}\n"
-        f"Firm Custom Rules: {rules.get('custom_rules', [])}\n"
-    )
-    contents.append(system_ctx)
-
-    for idx, uf in enumerate(uploaded_files):
-        name = uf.name.lower()
-        raw = uf.getvalue()
-        local_text = parsed_summaries[idx] if idx < len(parsed_summaries) else ""
-        if local_text:
-            contents.append(f"[Python/OCR Extracted Data from {uf.name}]\n{local_text[:120000]}")
-        elif name.endswith(".pdf"):
-            contents.append(types.Part.from_bytes(data=raw, mime_type="application/pdf"))
-            contents.append(f"[Attached PDF: {uf.name}]")
-        elif name.endswith((".png", ".jpg", ".jpeg", ".webp")):
-            mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
-            contents.append(types.Part.from_bytes(data=raw, mime_type=mime))
-            contents.append(f"[Attached Image: {uf.name}]")
-
-    contents.append(f"User Instruction: {user_prompt}")
-
-    resp = client.models.generate_content(
-        model=model_id.strip() or "gemini-3.5-flash-lite",
-        contents=contents,
-    )
-    answer_text = resp.text or "No response received."
-
-    tables = []
-    md_blocks = re.findall(r"(?:\|[^\n]+\|\n)+", answer_text)
-    for blk in md_blocks:
-        lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip().startswith("|")]
-        if len(lines) >= 3:
-            rows = []
-            for ln in lines:
-                cells = [c.strip() for c in ln.strip("|").split("|")]
-                if all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells):
-                    continue
-                rows.append(cells)
-            if len(rows) >= 2:
-                width = max(len(r) for r in rows)
-                padded = [r + [""] * (width - len(r)) for r in rows]
-                tables.append(pd.DataFrame(padded[1:], columns=padded[0]))
-
-    return answer_text, tables
-
-
-def run_openrouter_assistant(
-    uploaded_files: list,
-    parsed_summaries: list[str],
-    user_prompt: str,
-    api_key: str,
-    model_id: str,
-    rules: dict,
-) -> tuple[str, list[pd.DataFrame]]:
-    import urllib.request
-
-    system_ctx = (
-        "You are TaxOne Pro v2, an expert Indian Accounting, GST, TDS, and Reconciliation AI Assistant.\n"
-        "Respond in the user's language (Hindi/Hinglish/English) and always include clean Markdown tables "
-        "for lists, summaries, extracted data, or reconciliations.\n"
-        f"Active Firm: {selected_firm}\n"
-        f"Firm Notes: {rules.get('notes', '')}\n"
-        f"Firm Custom Rules: {rules.get('custom_rules', [])}\n"
-    )
-    parts = [system_ctx]
-    for idx, uf in enumerate(uploaded_files):
-        local_text = parsed_summaries[idx] if idx < len(parsed_summaries) else ""
-        if local_text:
-            parts.append(f"[Extracted Data from {uf.name}]\n{local_text[:100000]}")
-    parts.append(f"User Instruction: {user_prompt}")
-
-    payload = json.dumps({
-        "model": model_id.strip() or "google/gemini-2.0-flash-exp:free",
-        "messages": [{"role": "user", "content": "\n\n".join(parts)}],
-        "temperature": 0,
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://localhost",
-            "X-Title": "TaxOne Pro v2",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    answer_text = body["choices"][0]["message"]["content"] or "No response received."
-
-    tables = []
-    md_blocks = re.findall(r"(?:\|[^\n]+\|\n)+", answer_text)
-    for blk in md_blocks:
-        lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip().startswith("|")]
-        if len(lines) >= 3:
-            rows = []
-            for ln in lines:
-                cells = [c.strip() for c in ln.strip("|").split("|")]
-                if all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells):
-                    continue
-                rows.append(cells)
-            if len(rows) >= 2:
-                width = max(len(r) for r in rows)
-                padded = [r + [""] * (width - len(r)) for r in rows]
-                tables.append(pd.DataFrame(padded[1:], columns=padded[0]))
-
-    return answer_text, tables
-
-
-def call_ai_assistant(uploaded_files: list, parsed_summaries: list[str], user_prompt: str, rules: dict) -> tuple[str, list[pd.DataFrame], str]:
-    errors = []
-    if gemini_key.strip():
-        m_id = gemini_model.strip() or "gemini-3.5-flash-lite"
-        try:
-            ans, tbls = run_gemini_assistant(uploaded_files, parsed_summaries, user_prompt, gemini_key.strip(), m_id, rules)
-            return ans, tbls, f"Gemini ({m_id})"
-        except Exception as exc:
-            errors.append(f"Gemini ({m_id}): {exc}")
-
-    if openrouter_key.strip():
-        m_id = openrouter_model.strip() or "google/gemini-2.0-flash-exp:free"
-        try:
-            ans, tbls = run_openrouter_assistant(uploaded_files, parsed_summaries, user_prompt, openrouter_key.strip(), m_id, rules)
-            return ans, tbls, f"OpenRouter ({m_id})"
-        except Exception as exc:
-            errors.append(f"OpenRouter ({m_id}): {exc}")
-
-    if not errors:
-        raise RuntimeError("Sidebar mein apni **Gemini API Key** ya **OpenRouter API Key** daalein.")
-    raise RuntimeError("\n".join(errors))
 
 
 def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
@@ -953,6 +958,7 @@ def run_reconciliation(
 st.title("TaxOne Pro v2 — Folder AI Accountant")
 st.caption(
     f"Active Firm: **{selected_firm}** | "
+    f"AI: **{provider_name}** (`{active_model_id or 'select model'}`) | "
     "Pehle Python/Local OCR (0 AI) → Na ho tabhi AI Fallback"
 )
 
@@ -964,7 +970,7 @@ main_tab_ai, main_tab_folder, main_tab_upload, main_tab_memory = st.tabs([
 ])
 
 with main_tab_ai:
-    st.subheader("Smart Assistant — Pehle Python/OCR, Phir AI")
+    st.subheader("Smart Assistant — Pehle Python/OCR, Phir Universal AI")
     st.caption(
         "1 file par Party-wise Summary / Total (0 AI tokens) aur 2 files par Auto Reconciliation — "
         "dono pehle Python se chalenge."
@@ -1010,7 +1016,7 @@ with main_tab_ai:
                 if not prompt_text:
                     st.warning("Neeche box mein likhein ki kya karna hai.")
                 else:
-                    with st.spinner("AI aapki file padh raha hai..."):
+                    with st.spinner(f"{provider_name} ({active_model_id}) aapki file padh raha hai..."):
                         try:
                             parsed_texts = []
                             try:
@@ -1021,7 +1027,7 @@ with main_tab_ai:
                                 parsed_texts.append("")
                                 st.caption(f"Reader used: {files_list[0].name} → `direct-to-ai`")
 
-                            ans_text, extracted_tables, used_ai = call_ai_assistant(
+                            ans_text, extracted_tables, used_ai = call_universal_assistant(
                                 files_list, parsed_texts, prompt_text, firm_rules
                             )
                             st.caption(f"AI used: `{used_ai}`")
@@ -1059,7 +1065,7 @@ with main_tab_ai:
                 except Exception as py_exc:
                     st.warning(f"Local Python matching nahi ho payi ({py_exc}). Ab AI try kar raha hai...")
                     try:
-                        ans_text, extracted_tables, used_ai = call_ai_assistant(
+                        ans_text, extracted_tables, used_ai = call_universal_assistant(
                             files_list, ["", ""], prompt_text or "Compare both files and list mismatches.", firm_rules
                         )
                         st.caption(f"AI used: `{used_ai}`")
@@ -1101,7 +1107,7 @@ with main_tab_ai:
                         if engines_used:
                             st.caption("Readers used: " + " | ".join(engines_used))
 
-                        ans_text, extracted_tables, used_ai = call_ai_assistant(
+                        ans_text, extracted_tables, used_ai = call_universal_assistant(
                             files_list, parsed_texts, prompt_text, firm_rules
                         )
                         st.caption(f"AI used: `{used_ai}`")
