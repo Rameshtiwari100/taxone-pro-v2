@@ -151,10 +151,12 @@ use_local_tesseract = st.sidebar.checkbox(
 
 
 # ---------------------------------------------------------------------------
-# Parsing & OCR Helpers
+# Parsing, Auto Sheet Detection & OCR Helpers
 # ---------------------------------------------------------------------------
 def norm_text(val) -> str:
-    return re.sub(r"\s+", " ", str(val or "")).strip()
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    return re.sub(r"\s+", " ", str(val)).strip()
 
 
 def parse_num(val) -> float:
@@ -170,6 +172,95 @@ def parse_num(val) -> float:
 def strip_json_fences(text: str) -> str:
     text = (text or "").strip()
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+
+
+def smart_read_excel(raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFrame, str]:
+    """
+    Automatically picks the best sheet in multi-sheet Excel files (e.g., skips 'Read me'
+    and picks 'B2B' or any sheet named in the prompt) and detects multi-row/offset headers
+    like GSTR-2B rows 4-6.
+    """
+    xls = pd.ExcelFile(io.BytesIO(raw_bytes))
+    sheets = xls.sheet_names
+    p = (prompt_text or "").lower()
+
+    chosen_sheet = None
+    # 1. If user explicitly mentioned a sheet name in prompt
+    for s in sorted(sheets, key=len, reverse=True):
+        if s.lower() in p and len(s) >= 2:
+            chosen_sheet = s
+            break
+
+    # 2. Priority sheets for GST / accounting workbooks
+    if not chosen_sheet:
+        skip_words = {"read me", "readme", "instructions", "instruction", "guide", "help", "cover"}
+        priority_names = ["b2b", "b2ba", "b2b-cdnr", "cdnr", "purchase", "ledger", "bank", "statement", "sheet1"]
+        for pr in priority_names:
+            for s in sheets:
+                if s.strip().lower() == pr:
+                    chosen_sheet = s
+                    break
+            if chosen_sheet:
+                break
+
+    # 3. First non-instruction sheet
+    if not chosen_sheet:
+        skip_words = {"read me", "readme", "instructions", "instruction", "guide", "help", "cover"}
+        for s in sheets:
+            if not any(sw in s.lower() for sw in skip_words):
+                chosen_sheet = s
+                break
+
+    if not chosen_sheet:
+        chosen_sheet = sheets[0]
+
+    raw = pd.read_excel(xls, sheet_name=chosen_sheet, header=None)
+    if raw.empty:
+        return raw, f"excel-local [sheet: {chosen_sheet}]"
+
+    # Auto-detect header row (handles GSTR-2B 2-row merged headers on rows 4-6)
+    header_keywords = [
+        "gstin", "trade/legal", "invoice", "taxable", "integrated tax",
+        "central tax", "state/ut tax", "party", "particulars", "date", "amount", "debit", "credit"
+    ]
+    best_row = 0
+    best_score = 0
+    for r_idx in range(min(15, len(raw))):
+        row_text = " ".join(norm_text(x).lower() for x in raw.iloc[r_idx].tolist())
+        score = sum(1 for kw in header_keywords if kw in row_text)
+        if score > best_score:
+            best_score = score
+            best_row = r_idx
+
+    if best_score >= 2 and best_row + 1 < len(raw):
+        # Check if the very next row also contains sub-headers (like GSTR-2B row 5 & 6)
+        next_text = " ".join(norm_text(x).lower() for x in raw.iloc[best_row + 1].tolist())
+        next_score = sum(1 for kw in ["invoice number", "invoice date", "invoice value", "integrated tax", "central tax", "state/ut tax", "cess"] if kw in next_text)
+        if next_score >= 2:
+            headers = []
+            for c_idx in range(raw.shape[1]):
+                h1 = norm_text(raw.iat[best_row, c_idx])
+                h2 = norm_text(raw.iat[best_row + 1, c_idx])
+                name = h2 if h2 else (h1 if h1 else f"col_{c_idx + 1}")
+                headers.append(name)
+            data_df = raw.iloc[best_row + 2:].copy()
+        else:
+            headers = [norm_text(x) or f"col_{i + 1}" for i, x in enumerate(raw.iloc[best_row].tolist())]
+            data_df = raw.iloc[best_row + 1:].copy()
+    else:
+        return pd.read_excel(xls, sheet_name=chosen_sheet), f"excel-local [sheet: {chosen_sheet}]"
+
+    # Make column names unique
+    seen = {}
+    uniq_headers = []
+    for h in headers:
+        cnt = seen.get(h, 0)
+        uniq_headers.append(f"{h}_{cnt}" if cnt > 0 else h)
+        seen[h] = cnt + 1
+
+    data_df.columns = uniq_headers
+    data_df = data_df.dropna(how="all").reset_index(drop=True)
+    return data_df, f"excel-local [sheet: {chosen_sheet}]"
 
 
 def parse_gstr2b_json(raw_bytes: bytes) -> pd.DataFrame:
@@ -334,14 +425,14 @@ def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple
     raise RuntimeError(msg)
 
 
-def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
+def load_bytes_file(filename: str, raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFrame, str]:
     name = filename.lower()
     if name.endswith(".json"):
         return parse_gstr2b_json(raw_bytes), "json-local (0 AI)"
     if name.endswith(".csv"):
         return pd.read_csv(io.BytesIO(raw_bytes)), "csv-local (0 AI)"
     if name.endswith((".xlsx", ".xls")):
-        return pd.read_excel(io.BytesIO(raw_bytes)), "excel-local (0 AI)"
+        return smart_read_excel(raw_bytes, prompt_text)
     if name.endswith((".png", ".jpg", ".jpeg", ".webp")):
         mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
         return ocr_fallback_chain(raw_bytes, mime_type=mime, is_pdf=False)
@@ -381,11 +472,11 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
 
 def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text: str, rules: dict) -> bool:
     p = (prompt_text or "").lower()
-    summary_words = ["summary", "sampary", "samary", "party", "paty", "wise", "total", "group", "list", "gst", "tax"]
+    summary_words = ["summary", "sampary", "samary", "party", "paty", "wise", "total", "group", "list", "gst", "tax", "b2b", "2b"]
     if not any(w in p for w in summary_words):
         return False
 
-    df_raw, mode = load_bytes_file(filename, raw_bytes)
+    df_raw, mode = load_bytes_file(filename, raw_bytes, prompt_text)
     if df_raw is None or df_raw.empty:
         return False
 
@@ -393,25 +484,33 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
     if std["party"].eq("").all():
         return False
 
+    # Keep only valid rows that have a party name
+    valid_mask = std["party"].ne("")
+    df_valid = df_raw[valid_mask].copy()
+    party_series = std.loc[valid_mask, "party"]
+
     numeric_cols = {}
-    for col in df_raw.columns:
+    for col in df_valid.columns:
         lc = str(col).lower()
-        if any(k in lc for k in ["taxable", "igst", "cgst", "sgst", "cess", "invoice value", "total", "amount", "debit", "credit", "val"]):
-            vals = df_raw[col].map(parse_num)
-            if vals.abs().sum() > 0:
-                numeric_cols[str(col)] = vals
+        # Avoid duplicate tally-comparison columns after the core GST columns if present
+        if any(k in lc for k in ["taxable", "integrated tax", "central tax", "state/ut tax", "igst", "cgst", "sgst", "cess", "invoice value", "total", "amount", "debit", "credit"]):
+            if not lc.endswith("_1") and not lc.endswith("_2"):
+                vals = df_valid[col].map(parse_num)
+                if vals.abs().sum() > 0:
+                    numeric_cols[str(col)] = vals
 
     if numeric_cols:
         work = pd.DataFrame(numeric_cols)
-        work.insert(0, "Party", std["party"].replace("", "(Unknown)"))
+        work.insert(0, "Party", party_series.values)
+        work.insert(1, "Entries", 1)
         party_summary = work.groupby("Party", as_index=False).sum().round(2)
         sort_col = party_summary.columns[-1]
         party_summary = party_summary.sort_values(by=sort_col, ascending=False)
     else:
-        std["party"] = std["party"].replace("", "(Unknown)")
+        tmp = pd.DataFrame({"Party": party_series.values, "Amount": std.loc[valid_mask, "amount"].values})
         party_summary = (
-            std.groupby("party", as_index=False)
-            .agg(Entries=("amount", "count"), Total_Amount=("amount", "sum"))
+            tmp.groupby("Party", as_index=False)
+            .agg(Entries=("Amount", "count"), Total_Amount=("Amount", "sum"))
             .round(2)
             .sort_values(by="Total_Amount", ascending=False)
         )
@@ -419,7 +518,7 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
     st.success(f"Python Local Summary ready! Reader: `{mode}` (**0 AI tokens used**) | Parties: **{len(party_summary)}**")
     st.dataframe(party_summary, use_container_width=True)
 
-    total_row = {"Party" if "Party" in party_summary.columns else "party": "GRAND TOTAL"}
+    total_row = {"Party": "GRAND TOTAL"}
     for c in party_summary.columns[1:]:
         total_row[c] = round(float(party_summary[c].sum()), 2)
     excel_df = pd.concat([party_summary, pd.DataFrame([total_row])], ignore_index=True)
@@ -450,13 +549,23 @@ def run_gemini_assistant(uploaded_files: list, parsed_summaries: list[str], user
     contents = []
 
     system_ctx = (
-        f"You are TaxOne Pro v2, an expert Indian accounting, GST, TDS, and Excel assistant.\n"
+        "You are TaxOne Pro v2, an expert Indian Accounting, GST, TDS, and Reconciliation AI Assistant.\n"
+        "Your job is to understand any accounting file(s) and execute the user's instruction accurately in one shot.\n\n"
+        "CORE RULES:\n"
+        "1. MULTI-SHEET EXCEL & HEADER DETECTION:\n"
+        "   - Never assume the first sheet contains the data. Ignore 'Read me' or instruction sheets.\n"
+        "   - If the user mentions a sheet or section (e.g., B2B, B2BA, CDNR, Bank, Purchase), target that exact sheet.\n"
+        "   - For GSTR-2B Excel files, skip title rows and use the real headers (GSTIN, Trade/Legal name, Invoice No, Date, Value, Taxable, IGST, CGST, SGST, Cess).\n"
+        "2. AUTOMATIC TASK DETECTION:\n"
+        "   - Single File: Group by Party Name for 'party wise', 'summary', 'list', or 'total', sum numeric columns, count invoices, and add a GRAND TOTAL row.\n"
+        "   - Two or More Files: Reconcile by Invoice/Ref No + Party + Date + Amount and separate into Party Summary, Matched, Mismatch, Only in A, Only in B.\n"
+        "3. OUTPUT FORMAT:\n"
+        "   - Respond in the user's language (Hindi/Hinglish/English).\n"
+        "   - Always provide clean Markdown tables so they can be downloaded as Excel.\n"
+        "   - Never invent numbers; state clearly if any sheet or column is missing.\n\n"
         f"Active Firm: {selected_firm}\n"
         f"Firm Notes: {rules.get('notes', '')}\n"
         f"Firm Custom Rules: {rules.get('custom_rules', [])}\n"
-        "Answer clearly in the user's language (Hindi/Hinglish/English). "
-        "Whenever the user asks for a list, summary, extracted data, reconciliation, or table, "
-        "include a clean Markdown table so the user can download it as Excel."
     )
     contents.append(system_ctx)
 
@@ -542,12 +651,12 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
                 return c
         return None
 
-    c_date = pick_col(["date", "dt"])
-    c_ref = pick_col(["inv", "bill", "vch", "voucher", "challan", "ref", "no", "doc"])
-    c_party = pick_col(["party", "trade", "legal", "name", "particular", "narration", "supplier", "customer", "gstin", "desc"])
+    c_date = pick_col(["invoice date", "date", "dt"])
+    c_ref = pick_col(["invoice number", "inv", "bill", "vch", "voucher", "challan", "ref", "doc"])
+    c_party = pick_col(["trade/legal", "trade name", "legal name", "party", "supplier", "customer", "particular", "name", "gstin", "desc"])
     c_dr = pick_col(["debit", "dr", "withdrawal", "taxable"])
     c_cr = pick_col(["credit", "cr", "deposit"])
-    c_amt = pick_col(["amount", "amt", "total", "value", "net"])
+    c_amt = pick_col(["invoice value", "gross total", "amount", "amt", "total", "value", "net"])
 
     out = pd.DataFrame(index=df.index)
     out["date"] = df[c_date].fillna("").astype(str).map(norm_text) if c_date else ""
@@ -632,8 +741,8 @@ def run_reconciliation(
     quick_cmd: str,
     save_to_output_folder: bool = True,
 ):
-    df_a_raw, mode_a = load_bytes_file(name_a, bytes_a)
-    df_b_raw, mode_b = load_bytes_file(name_b, bytes_b)
+    df_a_raw, mode_a = load_bytes_file(name_a, bytes_a, quick_cmd)
+    df_b_raw, mode_b = load_bytes_file(name_b, bytes_b, quick_cmd)
     reco_mode = detect_mode(quick_cmd, df_a_raw, df_b_raw)
 
     a = standardize(df_a_raw, firm_rules)
@@ -769,8 +878,8 @@ with main_tab_ai:
         "Kya karna hai? (Hindi ya English mein likhein — 2 files ke liye khali bhi chhod sakte hain)",
         placeholder=(
             "Example:\n"
-            "- Iski summary banao party wise (1 file par Python 0-AI chalega)\n"
-            "- Dono files match karo aur mismatch nikalo (2 files par Python pehle chalega)\n"
+            "- isme b2b ki detail ko party wise karo aur total likho\n"
+            "- Dono files match karo aur mismatch nikalo\n"
             "- Is PDF se saare bill no, date, party aur GST nikalo"
         ),
         height=120,
@@ -804,7 +913,7 @@ with main_tab_ai:
                         try:
                             parsed_texts = []
                             try:
-                                df_local, eng = load_bytes_file(files_list[0].name, files_list[0].getvalue())
+                                df_local, eng = load_bytes_file(files_list[0].name, files_list[0].getvalue(), prompt_text)
                                 parsed_texts.append(df_local.to_csv(index=False))
                                 st.caption(f"Reader used: {files_list[0].name} → `{eng}`")
                             except Exception:
@@ -884,7 +993,7 @@ with main_tab_ai:
                         engines_used = []
                         for uf in files_list:
                             try:
-                                df_local, eng = load_bytes_file(uf.name, uf.getvalue())
+                                df_local, eng = load_bytes_file(uf.name, uf.getvalue(), prompt_text)
                                 parsed_texts.append(df_local.to_csv(index=False))
                                 engines_used.append(f"{uf.name} → `{eng}`")
                             except Exception:
