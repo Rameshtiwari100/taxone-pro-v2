@@ -307,9 +307,7 @@ def ocr_with_openrouter(file_bytes: bytes, mime_type: str, api_key: str, model_i
 
 
 def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple[pd.DataFrame, str]:
-    """PRIORITY: 1) Local Tesseract OCR (0 AI tokens) -> 2) Gemini AI -> 3) OpenRouter AI"""
     errors = []
-
     if use_local_tesseract:
         try:
             df = ocr_with_local_tesseract(file_bytes, is_pdf=is_pdf)
@@ -336,7 +334,6 @@ def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple
 
 
 def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
-    """PRIORITY: Local Python parsing first -> Local OCR -> AI OCR only if needed."""
     name = filename.lower()
     if name.endswith(".json"):
         return parse_gstr2b_json(raw_bytes), "json-local (0 AI)"
@@ -348,7 +345,6 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
         mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
         return ocr_fallback_chain(raw_bytes, mime_type=mime, is_pdf=False)
 
-    # Clear PDF -> Python pdfplumber (0 AI tokens)
     rows = []
     with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
         for page in pdf.pages:
@@ -380,6 +376,77 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
         return pd.DataFrame(padded[1:], columns=uniq_header), "pdf-text-local (0 AI)"
 
     return ocr_fallback_chain(raw_bytes, mime_type="application/pdf", is_pdf=True)
+
+
+def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text: str, rules: dict) -> bool:
+    """
+    Runs 0-AI local Python analysis on a single Excel/CSV/JSON/clear PDF file.
+    Returns True if handled locally, False if it should fall back to AI.
+    """
+    p = (prompt_text or "").lower()
+    summary_words = ["summary", "sampary", "samary", "party", "paty", "wise", "total", "group", "list", "gst", "tax"]
+    if not any(w in p for w in summary_words):
+        return False
+
+    df_raw, mode = load_bytes_file(filename, raw_bytes)
+    if df_raw is None or df_raw.empty:
+        return False
+
+    # Build a clean copy for grouping
+    std = standardize(df_raw, rules)
+    if std["party"].eq("").all():
+        return False
+
+    # Detect numeric columns from raw file too (for GST/Taxable/Amount totals)
+    numeric_cols = {}
+    for col in df_raw.columns:
+        lc = str(col).lower()
+        if any(k in lc for k in ["taxable", "igst", "cgst", "sgst", "cess", "invoice value", "total", "amount", "debit", "credit", "val"]):
+            vals = df_raw[col].map(parse_num)
+            if vals.abs().sum() > 0:
+                numeric_cols[str(col)] = vals
+
+    if numeric_cols:
+        work = pd.DataFrame(numeric_cols)
+        work.insert(0, "Party", std["party"].replace("", "(Unknown)"))
+        party_summary = work.groupby("Party", as_index=False).sum().round(2)
+        # Sort by the largest total column if present
+        sort_col = party_summary.columns[-1]
+        party_summary = party_summary.sort_values(by=sort_col, ascending=False)
+    else:
+        std["party"] = std["party"].replace("", "(Unknown)")
+        party_summary = (
+            std.groupby("party", as_index=False)
+            .agg(Entries=("amount", "count"), Total_Amount=("amount", "sum"))
+            .round(2)
+            .sort_values(by="Total_Amount", ascending=False)
+        )
+
+    st.success(f"Python Local Summary ready! Reader: `{mode}` (**0 AI tokens used**) | Parties: **{len(party_summary)}**")
+    st.dataframe(party_summary, use_container_width=True)
+
+    # Grand total row for Excel
+    total_row = {"Party" if "Party" in party_summary.columns else "party": "GRAND TOTAL"}
+    for c in party_summary.columns[1:]:
+        total_row[c] = round(float(party_summary[c].sum()), 2)
+    excel_df = pd.concat([party_summary, pd.DataFrame([total_row])], ignore_index=True)
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        excel_df.to_excel(writer, sheet_name="Party_Wise_Summary", index=False)
+        df_raw.to_excel(writer, sheet_name="Raw_Data", index=False)
+        style_workbook(writer)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    out_name = f"{safe_name(selected_firm)}_Party_Summary_{stamp}.xlsx"
+    st.download_button(
+        f"📥 Download Excel ({out_name})",
+        data=buf.getvalue(),
+        file_name=out_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+    return True
 
 
 def run_gemini_assistant(uploaded_files: list, parsed_summaries: list[str], user_prompt: str, api_key: str, rules: dict) -> tuple[str, list[pd.DataFrame]]:
@@ -463,13 +530,12 @@ def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
 
 
 def is_reco_intent(prompt: str, num_files: int) -> bool:
-    """Auto-detect if user wants Python 2-file matching/reconciliation."""
     if num_files != 2:
         return False
     p = (prompt or "").lower()
     if not p.strip():
         return True
-    reco_words = ["match", "reco", "reconcile", "compare", "diff", "mismatch", "milao", "milan", "compare karo", "check"]
+    reco_words = ["match", "reco", "reconcile", "compare", "diff", "mismatch", "milao", "milan", "check"]
     return any(w in p for w in reco_words)
 
 
@@ -485,7 +551,7 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
 
     c_date = pick_col(["date", "dt"])
     c_ref = pick_col(["inv", "bill", "vch", "voucher", "challan", "ref", "no", "doc"])
-    c_party = pick_col(["party", "name", "particular", "narration", "supplier", "customer", "gstin", "desc"])
+    c_party = pick_col(["party", "trade", "legal", "name", "particular", "narration", "supplier", "customer", "gstin", "desc"])
     c_dr = pick_col(["debit", "dr", "withdrawal", "taxable"])
     c_cr = pick_col(["credit", "cr", "deposit"])
     c_amt = pick_col(["amount", "amt", "total", "value", "net"])
@@ -695,8 +761,8 @@ main_tab_ai, main_tab_folder, main_tab_upload, main_tab_memory = st.tabs([
 with main_tab_ai:
     st.subheader("Smart Assistant — Pehle Python/OCR, Phir AI")
     st.caption(
-        "1 ya 2+ files daalein aur jo karna hai likhein. "
-        "Do files matching ke liye ye khud Python se pehle match karega (0 AI tokens)."
+        "1 file par Party-wise Summary / Total (0 AI tokens) aur 2 files par Auto Reconciliation — "
+        "dono pehle Python se chalenge."
     )
 
     ai_files = st.file_uploader(
@@ -710,9 +776,9 @@ with main_tab_ai:
         "Kya karna hai? (Hindi ya English mein likhein — 2 files ke liye khali bhi chhod sakte hain)",
         placeholder=(
             "Example:\n"
-            "- Dono files match karo aur mismatch nikalo (Python pehle chalega)\n"
-            "- Is PDF se saare bill no, date, party aur GST nikalo\n"
-            "- Is file mein 'Shakti' party ke saare entries ka total batao"
+            "- Iski summary banao party wise (1 file par Python 0-AI chalega)\n"
+            "- Dono files match karo aur mismatch nikalo (2 files par Python pehle chalega)\n"
+            "- Is PDF se saare bill no, date, party aur GST nikalo"
         ),
         height=120,
         key="ai_prompt",
@@ -722,8 +788,63 @@ with main_tab_ai:
         files_list = ai_files or []
         prompt_text = ai_prompt.strip()
 
-        # Case 1: 2 files & match/reco intent -> Auto Python Reconciliation FIRST (0 AI if readable)
-        if len(files_list) == 2 and is_reco_intent(prompt_text, len(files_list)):
+        # Case 1: Single file summary/total/party-wise -> Try Python FIRST (0 AI tokens)
+        if len(files_list) == 1:
+            handled_locally = False
+            with st.spinner("Pehle Python se file analyze ki ja rahi hai (0 AI tokens)..."):
+                try:
+                    handled_locally = run_single_file_python_summary(
+                        files_list[0].name,
+                        files_list[0].getvalue(),
+                        prompt_text,
+                        firm_rules,
+                    )
+                except Exception as py_exc:
+                    st.warning(f"Local Python analysis nahi ho paya ({py_exc}). Ab Gemini AI try kar raha hai...")
+
+            if not handled_locally:
+                if not prompt_text:
+                    st.warning("Neeche box mein likhein ki kya karna hai.")
+                elif not gemini_key.strip():
+                    st.error("Is sawaal ke liye sidebar mein apni **Gemini API Key** daalein.")
+                else:
+                    with st.spinner("Gemini AI aapki file padh raha hai..."):
+                        try:
+                            parsed_texts = []
+                            try:
+                                df_local, eng = load_bytes_file(files_list[0].name, files_list[0].getvalue())
+                                parsed_texts.append(df_local.to_csv(index=False))
+                                st.caption(f"Reader used: {files_list[0].name} → `{eng}`")
+                            except Exception:
+                                parsed_texts.append("")
+                                st.caption(f"Reader used: {files_list[0].name} → `direct-to-gemini-ai`")
+
+                            ans_text, extracted_tables = run_gemini_assistant(
+                                files_list, parsed_texts, prompt_text, gemini_key.strip(), firm_rules
+                            )
+                            st.markdown("### Jawab / Result")
+                            st.markdown(ans_text)
+
+                            if extracted_tables:
+                                buf = io.BytesIO()
+                                with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+                                    for idx, df_t in enumerate(extracted_tables, 1):
+                                        df_t.to_excel(writer, sheet_name=f"Table_{idx}", index=False)
+                                    style_workbook(writer)
+                                stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                                out_name = f"{safe_name(selected_firm)}_AI_Result_{stamp}.xlsx"
+                                st.download_button(
+                                    f"📥 Download Excel ({out_name})",
+                                    data=buf.getvalue(),
+                                    file_name=out_name,
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    use_container_width=True,
+                                )
+                        except Exception as exc:
+                            st.error(f"AI Error: {exc}")
+
+        # Case 2: 2 files & match/reco intent -> Auto Python Reconciliation FIRST (0 AI if readable)
+        elif len(files_list) == 2 and is_reco_intent(prompt_text, len(files_list)):
             with st.spinner("Auto-detecting both files & running Python/OCR first (0 AI tokens if possible)..."):
                 try:
                     run_reconciliation(
@@ -760,7 +881,7 @@ with main_tab_ai:
                     else:
                         st.error("Sidebar mein Gemini API Key daalein taaki fallback AI chal sake.")
 
-        # Case 2: Any other prompt -> Extract locally via Python/OCR first, then pass to AI
+        # Case 3: Other prompts (0 or 3+ files) -> Extract locally via Python/OCR first, then pass to AI
         else:
             if not prompt_text:
                 st.warning("Neeche box mein likhein ki kya karna hai.")
