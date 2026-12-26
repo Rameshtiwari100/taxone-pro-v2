@@ -580,7 +580,7 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
         out["amount"] = num_df.max(axis=1).round(2)
 
     if out["ref_no"].eq("").all():
-        blob = df.astype(str).agg(" ".join, axis=1)
+       blob = df.fillna("").astype(str).apply(lambda row: " ".join(str(x) for x in row), axis=1)
         out["ref_no"] = blob.map(
             lambda s: (
                 re.search(r"\b[A-Z]{0,4}[-/]?\d{2,}\b", s.upper()).group(0)
