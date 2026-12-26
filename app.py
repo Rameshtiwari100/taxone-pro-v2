@@ -149,6 +149,7 @@ use_local_tesseract = st.sidebar.checkbox(
     value=True,
 )
 
+
 # ---------------------------------------------------------------------------
 # Parsing & OCR Helpers
 # ---------------------------------------------------------------------------
@@ -379,10 +380,6 @@ def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]
 
 
 def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text: str, rules: dict) -> bool:
-    """
-    Runs 0-AI local Python analysis on a single Excel/CSV/JSON/clear PDF file.
-    Returns True if handled locally, False if it should fall back to AI.
-    """
     p = (prompt_text or "").lower()
     summary_words = ["summary", "sampary", "samary", "party", "paty", "wise", "total", "group", "list", "gst", "tax"]
     if not any(w in p for w in summary_words):
@@ -392,12 +389,10 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
     if df_raw is None or df_raw.empty:
         return False
 
-    # Build a clean copy for grouping
     std = standardize(df_raw, rules)
     if std["party"].eq("").all():
         return False
 
-    # Detect numeric columns from raw file too (for GST/Taxable/Amount totals)
     numeric_cols = {}
     for col in df_raw.columns:
         lc = str(col).lower()
@@ -410,7 +405,6 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
         work = pd.DataFrame(numeric_cols)
         work.insert(0, "Party", std["party"].replace("", "(Unknown)"))
         party_summary = work.groupby("Party", as_index=False).sum().round(2)
-        # Sort by the largest total column if present
         sort_col = party_summary.columns[-1]
         party_summary = party_summary.sort_values(by=sort_col, ascending=False)
     else:
@@ -425,7 +419,6 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
     st.success(f"Python Local Summary ready! Reader: `{mode}` (**0 AI tokens used**) | Parties: **{len(party_summary)}**")
     st.dataframe(party_summary, use_container_width=True)
 
-    # Grand total row for Excel
     total_row = {"Party" if "Party" in party_summary.columns else "party": "GRAND TOTAL"}
     for c in party_summary.columns[1:]:
         total_row[c] = round(float(party_summary[c].sum()), 2)
@@ -557,13 +550,13 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
     c_amt = pick_col(["amount", "amt", "total", "value", "net"])
 
     out = pd.DataFrame(index=df.index)
-    out["date"] = df[c_date].astype(str).map(norm_text) if c_date else ""
+    out["date"] = df[c_date].fillna("").astype(str).map(norm_text) if c_date else ""
     out["ref_no"] = (
-        df[c_ref].astype(str).map(lambda x: re.sub(r"[^A-Za-z0-9/-]", "", norm_text(x)).upper())
+        df[c_ref].fillna("").astype(str).map(lambda x: re.sub(r"[^A-Za-z0-9/-]", "", norm_text(x)).upper())
         if c_ref
         else ""
     )
-    out["party"] = df[c_party].astype(str).map(norm_text) if c_party else ""
+    out["party"] = df[c_party].fillna("").astype(str).map(norm_text) if c_party else ""
 
     aliases = {norm_text(k).lower(): norm_text(v) for k, v in (rules.get("party_aliases") or {}).items()}
     if aliases:
@@ -580,7 +573,7 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
         out["amount"] = num_df.max(axis=1).round(2)
 
     if out["ref_no"].eq("").all():
-       blob = df.fillna("").astype(str).apply(lambda row: " ".join(str(x) for x in row), axis=1)
+        blob = df.fillna("").astype(str).apply(lambda row: " ".join(str(x) for x in row), axis=1)
         out["ref_no"] = blob.map(
             lambda s: (
                 re.search(r"\b[A-Z]{0,4}[-/]?\d{2,}\b", s.upper()).group(0)
@@ -788,7 +781,6 @@ with main_tab_ai:
         files_list = ai_files or []
         prompt_text = ai_prompt.strip()
 
-        # Case 1: Single file summary/total/party-wise -> Try Python FIRST (0 AI tokens)
         if len(files_list) == 1:
             handled_locally = False
             with st.spinner("Pehle Python se file analyze ki ja rahi hai (0 AI tokens)..."):
@@ -843,7 +835,6 @@ with main_tab_ai:
                         except Exception as exc:
                             st.error(f"AI Error: {exc}")
 
-        # Case 2: 2 files & match/reco intent -> Auto Python Reconciliation FIRST (0 AI if readable)
         elif len(files_list) == 2 and is_reco_intent(prompt_text, len(files_list)):
             with st.spinner("Auto-detecting both files & running Python/OCR first (0 AI tokens if possible)..."):
                 try:
@@ -881,7 +872,6 @@ with main_tab_ai:
                     else:
                         st.error("Sidebar mein Gemini API Key daalein taaki fallback AI chal sake.")
 
-        # Case 3: Other prompts (0 or 3+ files) -> Extract locally via Python/OCR first, then pass to AI
         else:
             if not prompt_text:
                 st.warning("Neeche box mein likhein ki kya karna hai.")
