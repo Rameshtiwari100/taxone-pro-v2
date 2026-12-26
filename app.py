@@ -14,13 +14,13 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 st.set_page_config(
-    page_title="TaxOne Pro v2 — Zero-AI Accounting & Universal OCR",
+    page_title="TaxOne Pro v2 — Zero-AI Accounting & Auto Python Runner",
     page_icon="📊",
     layout="wide",
 )
 
 # ---------------------------------------------------------------------------
-# Universal AI Provider Presets (ONLY used for Photos/Scanned OCR or custom Q&A)
+# Universal AI Provider Presets (OpenAI-Compatible Endpoints)
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = {
     "Google Gemini (AI Studio)": {
@@ -112,18 +112,8 @@ def save_firm_rules(firm_dir: Path, rules: dict) -> None:
     )
 
 
-def list_files_in_subfolder(folder: Path) -> list[Path]:
-    if not folder.exists():
-        return []
-    files = [
-        p for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS
-    ]
-    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
-
-
 # ---------------------------------------------------------------------------
-# Sidebar: Vault Path, Firm Selection & Universal AI (Fallback for Photos Only)
+# Sidebar: Vault Path, Firm Selection & Universal AI Selector
 # ---------------------------------------------------------------------------
 st.sidebar.header("1) Vault Folder & Firm")
 vault_path_str = st.sidebar.text_input(
@@ -154,8 +144,11 @@ firm_rules = load_firm_rules(firm_dir)
 st.sidebar.caption(f"Folder: `{firm_dir}`")
 
 st.sidebar.divider()
-st.sidebar.header("2) AI Fallback (सिर्फ़ JPG/फ़ोटो OCR के लिए)")
-st.sidebar.caption("PDF, Excel, CSV, JSON के लिए AI Key की ज़रूरत नहीं है। सब कुछ Python से 0 AI में होता है।")
+st.sidebar.header("2) Universal AI (फ़ोटो OCR व Auto Python के लिए)")
+st.sidebar.caption(
+    "PDF, Excel, CSV, JSON के लिए AI Key की ज़रूरत नहीं है। "
+    "AI केवल JPG/फ़ोटो OCR या 'Auto AI → Python Runner' में कोड लिखने के लिए यूज़ होता है।"
+)
 
 provider_name = st.sidebar.selectbox("AI Provider", list(AI_PROVIDERS.keys()), index=0)
 provider_cfg = AI_PROVIDERS[provider_name]
@@ -167,12 +160,18 @@ try:
 except Exception:
     pass
 
-ai_api_key = st.sidebar.text_input(f"{provider_name} API Key (Optional)", value=default_key, type="password")
+ai_api_key = st.sidebar.text_input(
+    f"{provider_name} API Key (Optional)",
+    value=default_key,
+    type="password",
+)
 ai_base_url = st.sidebar.text_input("Base URL", value=provider_cfg["base_url"]).strip().rstrip("/")
 
 models_state_key = f"models_list_{provider_name}"
 if models_state_key not in st.session_state:
-    st.session_state[models_state_key] = [provider_cfg["default_model"]] if provider_cfg["default_model"] else []
+    st.session_state[models_state_key] = (
+        [provider_cfg["default_model"]] if provider_cfg["default_model"] else []
+    )
 
 if st.sidebar.button("🔄 Load Available Models", use_container_width=True):
     if not ai_api_key.strip() and "localhost" not in ai_base_url:
@@ -204,7 +203,11 @@ if st.sidebar.button("🔄 Load Available Models", use_container_width=True):
                 )
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
-                data_list = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+                data_list = (
+                    body.get("data", [])
+                    if isinstance(body, dict)
+                    else (body if isinstance(body, list) else [])
+                )
                 for item in data_list:
                     mid = item.get("id", "") if isinstance(item, dict) else str(item)
                     if mid:
@@ -219,7 +222,7 @@ if st.sidebar.button("🔄 Load Available Models", use_container_width=True):
             st.sidebar.error(f"Models load नहीं हुए: {exc}")
 
 model_options = list(st.session_state[models_state_key]) + ["Custom (नीचे लिखें)..."]
-selected_model_opt = st.sidebar.selectbox("Model", model_options, index=0)
+selected_model_opt = st.sidebar.selectbox("Model (Light / Flash / Pro)", model_options, index=0)
 if selected_model_opt == "Custom (नीचे लिखें)...":
     active_model_id = st.sidebar.text_input("Custom Model ID", value=provider_cfg["default_model"]).strip()
 else:
@@ -231,15 +234,28 @@ use_local_tesseract = st.sidebar.checkbox("Use Local Tesseract OCR fallback (off
 # ---------------------------------------------------------------------------
 # Helpers: AI Call, Parsing, Auto Sheet Detection & OCR
 # ---------------------------------------------------------------------------
-def call_openai_compatible_chat(messages: list[dict], base_url: str, api_key: str, model_id: str, temperature: float = 0.2, timeout: int = 90) -> str:
+def call_openai_compatible_chat(
+    messages: list[dict],
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    temperature: float = 0.2,
+    timeout: int = 90,
+) -> str:
     if not model_id:
         raise ValueError("कोई Model ID चुना नहीं है।")
     url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {"Content-Type": "application/json", "HTTP-Referer": "https://localhost", "X-Title": "TaxOne Pro v2"}
+    headers = {
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://localhost",
+        "X-Title": "TaxOne Pro v2",
+    }
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
     payload_dict = {"model": model_id, "messages": messages, "temperature": temperature}
-    req = urllib.request.Request(url, data=json.dumps(payload_dict).encode("utf-8"), headers=headers, method="POST")
+    req = urllib.request.Request(
+        url, data=json.dumps(payload_dict).encode("utf-8"), headers=headers, method="POST"
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     return body["choices"][0]["message"]["content"] or ""
@@ -296,7 +312,10 @@ def smart_read_excel(raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFr
     if raw.empty:
         return raw, f"excel-local [sheet: {chosen_sheet}]"
 
-    header_keywords = ["gstin", "trade/legal", "invoice", "taxable", "integrated tax", "central tax", "state/ut tax", "party", "particulars", "date", "amount", "debit", "credit"]
+    header_keywords = [
+        "gstin", "trade/legal", "invoice", "taxable", "integrated tax",
+        "central tax", "state/ut tax", "party", "particulars", "date", "amount", "debit", "credit"
+    ]
     best_row, best_score = 0, 0
     for r_idx in range(min(15, len(raw))):
         row_text = " ".join(norm_text(x).lower() for x in raw.iloc[r_idx].tolist())
@@ -306,9 +325,15 @@ def smart_read_excel(raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFr
 
     if best_score >= 2 and best_row + 1 < len(raw):
         next_text = " ".join(norm_text(x).lower() for x in raw.iloc[best_row + 1].tolist())
-        next_score = sum(1 for kw in ["invoice number", "invoice date", "invoice value", "integrated tax", "central tax", "state/ut tax", "cess"] if kw in next_text)
+        next_score = sum(
+            1 for kw in ["invoice number", "invoice date", "invoice value", "integrated tax", "central tax", "state/ut tax", "cess"]
+            if kw in next_text
+        )
         if next_score >= 2:
-            headers = [norm_text(raw.iat[best_row + 1, c]) or norm_text(raw.iat[best_row, c]) or f"col_{c + 1}" for c in range(raw.shape[1])]
+            headers = [
+                norm_text(raw.iat[best_row + 1, c]) or norm_text(raw.iat[best_row, c]) or f"col_{c + 1}"
+                for c in range(raw.shape[1])
+            ]
             data_df = raw.iloc[best_row + 2:].copy()
         else:
             headers = [norm_text(x) or f"col_{i + 1}" for i, x in enumerate(raw.iloc[best_row].tolist())]
@@ -343,9 +368,15 @@ def parse_gstr2b_json(raw_bytes: bytes) -> pd.DataFrame:
                     cess += parse_num(det.get("cess", 0))
                 val = parse_num(inv.get("val", 0))
                 rows.append({
-                    "date": inv.get("dt", ""), "ref_no": inv.get("inum", ""), "party": party, "gstin": gstin,
-                    "taxable": round(taxable, 2), "igst": round(igst, 2), "cgst": round(cgst, 2),
-                    "sgst": round(sgst, 2), "cess": round(cess, 2),
+                    "date": inv.get("dt", ""),
+                    "ref_no": inv.get("inum", ""),
+                    "party": party,
+                    "gstin": gstin,
+                    "taxable": round(taxable, 2),
+                    "igst": round(igst, 2),
+                    "cgst": round(cgst, 2),
+                    "sgst": round(sgst, 2),
+                    "cess": round(cess, 2),
                     "amount": round(val if val else taxable + igst + cgst + sgst + cess, 2),
                 })
         return pd.DataFrame(rows)
@@ -366,7 +397,12 @@ def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
                 texts.append(pytesseract.image_to_string(page.to_image(resolution=200).original))
     else:
         texts.append(pytesseract.image_to_string(Image.open(io.BytesIO(file_bytes))))
-    rows = [[p.strip() for p in re.split(r"\s{2,}|\t|\s\|\s", norm_text(ln)) if p.strip()] for blk in texts for ln in blk.splitlines() if norm_text(ln)]
+    rows = [
+        [p.strip() for p in re.split(r"\s{2,}|\t|\s\|\s", norm_text(ln)) if p.strip()]
+        for blk in texts
+        for ln in blk.splitlines()
+        if norm_text(ln)
+    ]
     if not rows:
         raise ValueError("Tesseract extracted no readable text.")
     w = max(len(r) for r in rows)
@@ -374,14 +410,20 @@ def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
 
 
 def ocr_with_universal_ai(file_bytes: bytes, mime_type: str) -> pd.DataFrame:
-    prompt = "Extract ALL transaction rows from this document as a JSON array of objects with keys: date, ref_no, party, debit, credit, amount, gstin. Return ONLY valid JSON."
+    prompt = (
+        "Extract ALL transaction rows from this document as a JSON array of objects with keys: "
+        "date, ref_no, party, debit, credit, amount, gstin. Return ONLY valid JSON."
+    )
     b64 = base64.b64encode(file_bytes).decode("utf-8")
     data_url = f"data:{mime_type};base64,{b64}"
     if provider_name == "Google Gemini (AI Studio)":
         from google import genai
         from google.genai import types
         client = genai.Client(api_key=ai_api_key.strip())
-        resp = client.models.generate_content(model=active_model_id, contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt])
+        resp = client.models.generate_content(
+            model=active_model_id,
+            contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
+        )
         rows = json.loads(strip_json_fences(resp.text))
     else:
         content = [{"type": "text", "text": prompt}]
@@ -389,7 +431,13 @@ def ocr_with_universal_ai(file_bytes: bytes, mime_type: str) -> pd.DataFrame:
             content.append({"type": "image_url", "image_url": {"url": data_url}})
         else:
             content.append({"type": "file", "file": {"filename": "doc.pdf", "file_data": data_url}})
-        raw_out = call_openai_compatible_chat(messages=[{"role": "user", "content": content}], base_url=ai_base_url, api_key=ai_api_key, model_id=active_model_id, temperature=0.1)
+        raw_out = call_openai_compatible_chat(
+            messages=[{"role": "user", "content": content}],
+            base_url=ai_base_url,
+            api_key=ai_api_key,
+            model_id=active_model_id,
+            temperature=0.1,
+        )
         rows = json.loads(strip_json_fences(raw_out))
     if not isinstance(rows, list):
         raise ValueError("AI OCR did not return a JSON list.")
@@ -410,7 +458,10 @@ def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple
             return ocr_with_universal_ai(file_bytes, mime_type), f"ai-ocr ({provider_name} / {active_model_id})"
         except Exception as exc:
             errors.append(f"{provider_name}: {exc}")
-    raise RuntimeError("Scanned/photo file पढ़ी नहीं जा सकी। " + (" | ".join(errors) if errors else "कृपया साइडबार में AI Key डालें।"))
+    raise RuntimeError(
+        "Scanned/photo file पढ़ी नहीं जा सकी। "
+        + (" | ".join(errors) if errors else "कृपया साइडबार में AI Key डालें।")
+    )
 
 
 def load_bytes_file(filename: str, raw_bytes: bytes, prompt_text: str = "") -> tuple[pd.DataFrame, str]:
@@ -481,25 +532,48 @@ def style_workbook(writer: pd.ExcelWriter):
 
 
 def export_all_files_to_excel_zero_ai(files_list: list, prompt_text: str):
-    """Exports ANY number of files (1, 2, 3, 10+) directly into a formatted Excel workbook with 0 AI tokens."""
+    """Exports ANY number of files to Excel (0 AI). Merges into ONE sheet if requested."""
+    p = (prompt_text or "").lower()
+    merge_words = [
+        "merge", "combine", "ek sath", "ek saath", "eksath",
+        "jod", "mila", "single sheet", "one sheet", "ek sheet",
+        "all in one", "एक साथ", "जोड़", "मिला"
+    ]
+    should_merge = any(w in p for w in merge_words)
+
     buf = io.BytesIO()
     used_readers = []
     preview_dfs = []
+    all_dfs = []
+
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         for i, uf in enumerate(files_list, 1):
             df_out, eng = load_bytes_file(uf.name, uf.getvalue(), prompt_text)
             used_readers.append(f"{uf.name} → `{eng}`")
-            base_name = re.sub(r'[\\/*?:\[\]]', "_", Path(uf.name).stem)[:27]
-            sheet_name = f"{i}_{base_name}"[:31]
-            df_out.to_excel(writer, sheet_name=sheet_name, index=False)
-            preview_dfs.append((sheet_name, df_out))
+
+            if should_merge:
+                df_copy = df_out.copy()
+                df_copy.insert(0, "Source_File", uf.name)
+                all_dfs.append(df_copy)
+            else:
+                base_name = re.sub(r'[\\/*?:\[\]]', "_", Path(uf.name).stem)[:27]
+                sheet_name = f"{i}_{base_name}"[:31]
+                df_out.to_excel(writer, sheet_name=sheet_name, index=False)
+                preview_dfs.append((sheet_name, df_out))
+
+        if should_merge and all_dfs:
+            combined_df = pd.concat(all_dfs, ignore_index=True, sort=False)
+            combined_df.to_excel(writer, sheet_name="Combined_Data", index=False)
+            preview_dfs.append(("Combined_Data", combined_df))
+
         style_workbook(writer)
 
-    st.success(f"{len(files_list)} फ़ाइलें सीधे Excel में बदल दी गईं! (**0 AI tokens / ₹0 खर्च**)")
+    mode_label = "एक ही शीट (Combined_Data) में जोड़ दी गई हैं" if should_merge else "अलग-अलग शीट में बदल दी गई हैं"
+    st.success(f"{len(files_list)} फ़ाइलें {mode_label}! (**0 AI tokens / ₹0 खर्च**)")
     st.caption("Readers used: " + " | ".join(used_readers))
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    out_name = f"{safe_name(selected_firm)}_All_Files_{stamp}.xlsx"
+    out_name = f"{safe_name(selected_firm)}_{'Combined' if should_merge else 'All_Files'}_{stamp}.xlsx"
     st.download_button(
         f"📥 Download Excel ({out_name})",
         data=buf.getvalue(),
@@ -545,11 +619,13 @@ def is_summary_intent(prompt: str) -> bool:
 def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
     df = df.copy()
     cols_lower = {c: str(c).lower().strip() for c in df.columns}
+
     def pick_col(keys):
         for c, lc in cols_lower.items():
             if any(k in lc for k in keys):
                 return c
         return None
+
     c_date = pick_col(["invoice date", "date", "dt"])
     c_ref = pick_col(["invoice number", "inv", "bill", "vch", "voucher", "challan", "ref", "doc"])
     c_party = pick_col(["trade/legal", "trade name", "legal name", "party", "supplier", "customer", "particular", "name", "gstin", "desc"])
@@ -572,7 +648,10 @@ def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
         out["amount"] = df[c_amt].map(parse_num).round(2)
     else:
         out["amount"] = df.apply(lambda col: col.map(parse_num)).max(axis=1).round(2)
-    out["match_key"] = [f"{p}|{r}" if (p and r) else (r if r else f"{d}|{a}") for p, r, d, a in zip(out["party"], out["ref_no"], out["date"], out["amount"])]
+    out["match_key"] = [
+        f"{p}|{r}" if (p and r) else (r if r else f"{d}|{a}")
+        for p, r, d, a in zip(out["party"], out["ref_no"], out["date"], out["amount"])
+    ]
     return out
 
 
@@ -600,7 +679,13 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
         work.insert(1, "Entries", 1)
         party_summary = work.groupby("Party", as_index=False).sum().round(2).sort_values(by=work.columns[-1], ascending=False)
     else:
-        party_summary = pd.DataFrame({"Party": party_series.values, "Amount": std.loc[valid_mask, "amount"].values}).groupby("Party", as_index=False).agg(Entries=("Amount", "count"), Total_Amount=("Amount", "sum")).round(2).sort_values(by="Total_Amount", ascending=False)
+        party_summary = (
+            pd.DataFrame({"Party": party_series.values, "Amount": std.loc[valid_mask, "amount"].values})
+            .groupby("Party", as_index=False)
+            .agg(Entries=("Amount", "count"), Total_Amount=("Amount", "sum"))
+            .round(2)
+            .sort_values(by="Total_Amount", ascending=False)
+        )
     st.success(f"Python Local Summary ready! Reader: `{mode}` (**0 AI tokens used**) | Parties: **{len(party_summary)}**")
     st.dataframe(party_summary, use_container_width=True)
     total_row = {"Party": "GRAND TOTAL", **{c: round(float(party_summary[c].sum()), 2) for c in party_summary.columns[1:]}}
@@ -611,7 +696,13 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
         df_raw.to_excel(writer, sheet_name="Raw_Data", index=False)
         style_workbook(writer)
     out_name = f"{safe_name(selected_firm)}_Party_Summary_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-    st.download_button(f"📥 Download Excel ({out_name})", data=buf.getvalue(), file_name=out_name, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+    st.download_button(
+        f"📥 Download Excel ({out_name})",
+        data=buf.getvalue(),
+        file_name=out_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
     return True
 
 
@@ -651,7 +742,13 @@ def run_reconciliation(name_a: str, bytes_a: bytes, name_b: str, bytes_b: bytes,
         df_b_raw.to_excel(writer, sheet_name="File_B_Raw", index=False)
         style_workbook(writer)
     out_name = f"{safe_name(selected_firm)}_{reco_mode.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-    st.download_button(f"📥 Download {out_name}", data=out_buf.getvalue(), file_name=out_name, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+    st.download_button(
+        f"📥 Download {out_name}",
+        data=out_buf.getvalue(),
+        file_name=out_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
 
 
 def extract_markdown_tables(answer_text: str) -> list[pd.DataFrame]:
@@ -659,7 +756,11 @@ def extract_markdown_tables(answer_text: str) -> list[pd.DataFrame]:
     for blk in re.findall(r"(?:\|[^\n]+\|\n)+", answer_text):
         lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip().startswith("|")]
         if len(lines) >= 3:
-            rows = [[c.strip() for c in ln.strip("|").split("|")] for ln in lines if not all(re.fullmatch(r":?-+:?", c.strip().replace(" ", "")) for c in ln.strip("|").split("|"))]
+            rows = [
+                [c.strip() for c in ln.strip("|").split("|")]
+                for ln in lines
+                if not all(re.fullmatch(r":?-+:?", c.strip().replace(" ", "")) for c in ln.strip("|").split("|"))
+            ]
             if len(rows) >= 2:
                 w = max(len(r) for r in rows)
                 padded = [r + [""] * (w - len(r)) for r in rows]
@@ -669,25 +770,67 @@ def extract_markdown_tables(answer_text: str) -> list[pd.DataFrame]:
 
 def call_universal_assistant(uploaded_files: list, parsed_summaries: list[str], user_prompt: str, rules: dict) -> tuple[str, list[pd.DataFrame], str]:
     if not ai_api_key.strip() and "localhost" not in ai_base_url:
-        raise RuntimeError(f"इस सवाल के लिए साइडबार में **{provider_name} API Key** डालें (या ऊपर PDF/Excel कन्वर्ट करने के लिए AI की ज़रूरत नहीं है)।")
-    system_ctx = f"You are TaxOne Pro v2, an expert Indian Accounting, GST, and Reconciliation Assistant. Respond in the user's language with clean Markdown tables.\nFirm: {selected_firm}\nNotes: {rules.get('notes', '')}\n"
-    user_parts = [f"[Data from {uf.name}]\n{parsed_summaries[i][:100000]}" for i, uf in enumerate(uploaded_files) if i < len(parsed_summaries) and parsed_summaries[i]]
+        raise RuntimeError(
+            f"इस सवाल के लिए साइडबार में **{provider_name} API Key** डालें "
+            "(PDF/Excel कन्वर्ट करने के लिए AI की ज़रूरत नहीं है)।"
+        )
+    system_ctx = (
+        "You are TaxOne Pro v2, an expert Indian Accounting, GST, and Reconciliation Assistant. "
+        "Respond in the user's language with clean Markdown tables.\n"
+        f"Firm: {selected_firm}\nNotes: {rules.get('notes', '')}\n"
+    )
+    user_parts = [
+        f"[Data from {uf.name}]\n{parsed_summaries[i][:100000]}"
+        for i, uf in enumerate(uploaded_files)
+        if i < len(parsed_summaries) and parsed_summaries[i]
+    ]
     user_parts.append(f"User Instruction: {user_prompt}")
-    ans_text = call_openai_compatible_chat(messages=[{"role": "system", "content": system_ctx}, {"role": "user", "content": "\n\n".join(user_parts)}], base_url=ai_base_url, api_key=ai_api_key, model_id=active_model_id, temperature=0.2)
+    ans_text = call_openai_compatible_chat(
+        messages=[{"role": "system", "content": system_ctx}, {"role": "user", "content": "\n\n".join(user_parts)}],
+        base_url=ai_base_url,
+        api_key=ai_api_key,
+        model_id=active_model_id,
+        temperature=0.2,
+    )
     return ans_text or "No response.", extract_markdown_tables(ans_text), f"{provider_name} / {active_model_id}"
 
 
 # ---------------------------------------------------------------------------
-# Main UI
+# Main UI Tabs
 # ---------------------------------------------------------------------------
-st.title("TaxOne Pro v2 — Zero-AI Accounting Tool")
-st.caption(f"Active Firm: **{selected_firm}** | सभी PDF, Excel, CSV, JSON सीधे Python से चलेंगे (0 AI / ₹0 खर्च) — AI सिर्फ़ JPG/फ़ोटो OCR या कस्टम सवाल के लिए है।")
+st.title("TaxOne Pro v2 — Zero-AI Accounting & Auto Python Runner")
+st.caption(
+    f"Active Firm: **{selected_firm}** | "
+    f"AI: **{provider_name}** (`{active_model_id or 'select model'}`) | "
+    "सभी PDF, Excel, CSV, JSON सीधे Python से चलेंगे (0 AI / ₹0 खर्च)"
+)
 
-tab_smart, tab_reco, tab_mem = st.tabs(["💬 Smart Assistant (0-AI Default)", "⬆️ Quick Reco (2 Files)", "🧠 Firm Memory"])
+tab_smart, tab_reco, tab_logic, tab_mem = st.tabs([
+    "💬 Smart Assistant (0-AI Default)",
+    "⬆️ Quick Reco (2 Files)",
+    "⚡ Auto AI → Python Runner",
+    "🧠 Firm Memory",
+])
 
 with tab_smart:
-    ai_files = st.file_uploader("कोई भी फ़ाइल अपलोड करें (1, 2, 3 या जितनी चाहें)", type=["pdf", "xlsx", "xls", "csv", "json", "png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key="ai_files")
-    ai_prompt = st.text_area("क्या करना है? (खाली छोड़ने पर Python खुद Excel में बदल देगा)", placeholder="उदाहरण:\n- (खाली छोड़ें या लिखें 'excel me bana do' → सभी फ़ाइलों की अलग-अलग Excel शीट)\n- b2b party wise summary\n- match both files", height=100, key="ai_prompt")
+    ai_files = st.file_uploader(
+        "कोई भी फ़ाइल अपलोड करें (1, 2, 3 या जितनी चाहें)",
+        type=["pdf", "xlsx", "xls", "csv", "json", "png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+        key="ai_files",
+    )
+    ai_prompt = st.text_area(
+        "क्या करना है? (खाली छोड़ने पर Python खुद Excel में बदल देगा)",
+        placeholder=(
+            "उदाहरण:\n"
+            "- तीनों फाइल को एक साथ कर दो (एक ही शीट में जुड़ जाएँगी)\n"
+            "- excel me bana do (हर फ़ाइल की अलग शीट)\n"
+            "- b2b party wise summary\n"
+            "- match both files"
+        ),
+        height=100,
+        key="ai_prompt",
+    )
 
     if st.button("🚀 Run (Python First — 0 AI)", type="primary", use_container_width=True):
         files_list = ai_files or []
@@ -698,7 +841,11 @@ with tab_smart:
         elif len(files_list) == 2 and is_reco_intent(prompt_text, len(files_list)):
             with st.spinner("Python दोनों फ़ाइलों का मिलान कर रहा है (0 AI)..."):
                 try:
-                    run_reconciliation(files_list[0].name, files_list[0].getvalue(), files_list[1].name, files_list[1].getvalue(), prompt_text)
+                    run_reconciliation(
+                        files_list[0].name, files_list[0].getvalue(),
+                        files_list[1].name, files_list[1].getvalue(),
+                        prompt_text,
+                    )
                 except Exception as exc:
                     st.error(f"Error: {exc}")
         elif len(files_list) == 1 and is_summary_intent(prompt_text):
@@ -708,7 +855,17 @@ with tab_smart:
                         export_all_files_to_excel_zero_ai(files_list, prompt_text)
                 except Exception as exc:
                     st.error(f"Error: {exc}")
-        elif files_list and (not prompt_text or any(k in prompt_text.lower() for k in ["excel", "xlsx", "convert", "bana do", "banado", "export", "pdf", "sheet", "table"])):
+        elif files_list and (
+            not prompt_text
+            or any(
+                k in prompt_text.lower()
+                for k in [
+                    "excel", "xlsx", "convert", "bana do", "banado", "export",
+                    "pdf", "sheet", "table", "merge", "combine", "ek sath",
+                    "ek saath", "एक साथ", "जोड़", "मिला"
+                ]
+            )
+        ):
             with st.spinner("Python बिना AI के सभी फ़ाइलों को Excel में बदल रहा है (0 AI tokens)..."):
                 try:
                     export_all_files_to_excel_zero_ai(files_list, prompt_text)
@@ -733,7 +890,13 @@ with tab_smart:
                             for idx, df_t in enumerate(tbls, 1):
                                 df_t.to_excel(writer, sheet_name=f"Table_{idx}", index=False)
                             style_workbook(writer)
-                        st.download_button("📥 Download Excel Result", data=buf.getvalue(), file_name=f"{safe_name(selected_firm)}_AI_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                        st.download_button(
+                            "📥 Download Excel Result",
+                            data=buf.getvalue(),
+                            file_name=f"{safe_name(selected_firm)}_AI_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                        )
                 except Exception as exc:
                     st.error(f"AI Error: {exc}")
 
@@ -748,11 +911,193 @@ with tab_reco:
         except Exception as exc:
             st.error(str(exc))
 
+with tab_logic:
+    st.subheader("⚡ Auto AI → Python Runner")
+    st.caption(
+        "फ़ाइलें अपलोड करें → हिंदी/English में लिखें कि क्या चाहिए → "
+        "AI खुद Python कोड लिखकर नीचे बॉक्स में डालेगा और Python तुरंत Excel बना देगा।"
+    )
+
+    logic_files = st.file_uploader(
+        "अपनी सभी फ़ाइलें यहाँ अपलोड करें (Stock, Bank, Cancel Bill, आदि)",
+        type=["pdf", "xlsx", "xls", "csv", "json"],
+        accept_multiple_files=True,
+        key="logic_files",
+    )
+
+    loaded_dfs = {}
+    schema_lines = []
+    if logic_files:
+        for i, uf in enumerate(logic_files, 1):
+            try:
+                df_tmp, eng = load_bytes_file(uf.name, uf.getvalue(), "")
+                key_name = f"df_{i}"
+                loaded_dfs[key_name] = df_tmp
+                cols_str = ", ".join(str(c) for c in df_tmp.columns[:25])
+                sample_csv = df_tmp.head(3).to_csv(index=False).strip()
+                schema_lines.append(
+                    f"DataFrame `{key_name}` = `{uf.name}` ({len(df_tmp)} rows)\n"
+                    f"Columns: [{cols_str}]\n"
+                    f"Sample rows:\n{sample_csv}\n"
+                )
+            except Exception as exc:
+                st.warning(f"{uf.name} पढ़ने में दिक्कत: {exc}")
+
+        if schema_lines:
+            with st.expander(f"✅ {len(loaded_dfs)} फ़ाइलें लोड हो गईं (कॉलम देखें)"):
+                for i, (k, df_v) in enumerate(loaded_dfs.items(), 1):
+                    st.markdown(f"**`{k}`** — `{logic_files[i-1].name}` ({len(df_v)} rows)")
+                    st.dataframe(df_v.head(3), use_container_width=True)
+
+    user_instruction = st.text_area(
+        "1) आपको क्या-क्या चाहिए? (अपनी भाषा में लिखें)",
+        height=130,
+        placeholder=(
+            "उदाहरण:\n"
+            "- df_1 स्टॉक है, df_2 बैंक पेमेंट है, df_3 कैंसिल बिल हैं। "
+            "पहले बैंक पेमेंट मैच करो, कैंसिल बिल की तारीख और नंबर दोबारा यूज़ करो, "
+            "बचा हुआ स्टॉक कैश में डालो, और एक अलग Audit शीट में टोटल चेक करो।"
+        ),
+        key="logic_user_instruction",
+    )
+
+    if "logic_py_code" not in st.session_state:
+        st.session_state["logic_py_code"] = ""
+
+    def run_python_code_and_export(code_to_run: str):
+        import numpy as np
+        exec_env = {
+            "pd": pd,
+            "np": np,
+            "re": re,
+            "io": io,
+            "datetime": datetime,
+            "dfs": loaded_dfs,
+            "output_sheets": {},
+            **loaded_dfs,
+        }
+        exec(code_to_run, exec_env)
+        out_sheets = exec_env.get("output_sheets", {})
+
+        if not out_sheets or not isinstance(out_sheets, dict):
+            st.warning(
+                "कोड चल गया, लेकिन `output_sheets` में कोई डेटा नहीं मिला। "
+                "नीचे बॉक्स में कोड के अंत में ऐसा जोड़ें: `output_sheets = {'Result': final_df}`"
+            )
+            return
+
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            for sname, sdf in out_sheets.items():
+                safe_sname = re.sub(r'[\\/*?:\[\]]', "_", str(sname))[:31]
+                if isinstance(sdf, pd.DataFrame):
+                    sdf.to_excel(writer, sheet_name=safe_sname, index=False)
+            style_workbook(writer)
+
+        st.success(f"सफलतापूर्वक {len(out_sheets)} शीट तैयार हो गईं!")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M")
+        out_name = f"{safe_name(selected_firm)}_AI_Python_{stamp}.xlsx"
+        st.download_button(
+            f"📥 Download Excel ({out_name})",
+            data=buf.getvalue(),
+            file_name=out_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+        for sname, sdf in out_sheets.items():
+            if isinstance(sdf, pd.DataFrame):
+                with st.expander(f"Preview: {sname} ({len(sdf)} rows)"):
+                    st.dataframe(sdf.head(50), use_container_width=True)
+
+    col_run1, col_run2 = st.columns([2, 1])
+    with col_run1:
+        ai_and_run_clicked = st.button(
+            "🤖 AI से कोड बनवाएँ और तुरंत Python से चलाएँ",
+            type="primary",
+            use_container_width=True,
+        )
+    with col_run2:
+        rerun_only_clicked = st.button(
+            "▶ सिर्फ़ नीचे वाला Python कोड चलाएँ (0 AI)",
+            use_container_width=True,
+        )
+
+    code_ready_to_run = False
+    if ai_and_run_clicked:
+        if not loaded_dfs:
+            st.warning("पहले कम से कम एक फ़ाइल अपलोड करें।")
+        elif not user_instruction.strip():
+            st.warning("ऊपर बॉक्स में लिखें कि आपको क्या-क्या चाहिए।")
+        elif not ai_api_key.strip() and "localhost" not in ai_base_url:
+            st.error(f"साइडबार में **{provider_name} API Key** डालें ताकि AI आपका Python कोड लिख सके।")
+        else:
+            with st.spinner(f"{provider_name} ({active_model_id}) आपकी बात समझकर Python कोड लिख रहा है..."):
+                try:
+                    sys_prompt = (
+                        "You are an expert Python & pandas developer for Indian accounting, GST, billing, and reconciliation.\n"
+                        "Convert the user's plain-language business logic into clean, executable Python code.\n"
+                        "STRICT RULES:\n"
+                        "1. Already available in scope: pd, np, re, io, datetime, dfs, and df_1, df_2, ...\n"
+                        "2. Do NOT read files from disk; use df_1, df_2, etc. directly (copy them before mutating).\n"
+                        "3. Handle messy Excel/PDF types safely (use pd.to_numeric(..., errors='coerce').fillna(0), clean strings, handle missing/NaN).\n"
+                        "4. Put all final output DataFrames into a dict named `output_sheets`, e.g. `output_sheets = {'Sales': df_sales, 'Audit': df_audit}`.\n"
+                        "5. Return ONLY raw Python code inside a single ```python ... ``` block, no explanations."
+                    )
+                    user_msg = (
+                        "Loaded DataFrames:\n"
+                        + "\n---\n".join(schema_lines)
+                        + f"\n\nUser Business Logic:\n{user_instruction.strip()}"
+                    )
+                    raw_ai_reply = call_openai_compatible_chat(
+                        messages=[
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        base_url=ai_base_url,
+                        api_key=ai_api_key,
+                        model_id=active_model_id,
+                        temperature=0.1,
+                    )
+                    code_match = re.search(r"```(?:python)?\s*(.*?)```", raw_ai_reply, flags=re.S)
+                    generated_code = (code_match.group(1) if code_match else raw_ai_reply).strip()
+                    st.session_state["logic_py_code"] = generated_code
+                    code_ready_to_run = True
+                except Exception as ai_exc:
+                    st.error(f"AI से कोड बनवाने में एरर: {ai_exc}")
+
+    user_py_code = st.text_area(
+        "2) Python कोड (AI द्वारा अपने आप भरा जाएगा; ज़रूरत हो तो एडिट करें)",
+        height=240,
+        key="logic_py_code",
+    )
+
+    if code_ready_to_run and st.session_state.get("logic_py_code"):
+        with st.spinner("अब Python इस कोड को आपकी फ़ाइलों पर चला रहा है (0 AI)..."):
+            try:
+                run_python_code_and_export(st.session_state["logic_py_code"])
+            except Exception as py_exc:
+                st.error(f"AI ने कोड लिख दिया, लेकिन Python में चलाते समय एरर आया: {py_exc}")
+                st.info("ऊपर बॉक्स में कोड दिख रहा है — आप उसे सुधारकर 'सिर्फ़ नीचे वाला Python कोड चलाएँ' दबा सकते हैं।")
+    elif rerun_only_clicked:
+        if not loaded_dfs:
+            st.warning("पहले फ़ाइल अपलोड करें।")
+        elif not user_py_code.strip():
+            st.warning("कोड बॉक्स खाली है। पहले AI से कोड बनवाएँ या खुद पेस्ट करें।")
+        else:
+            with st.spinner("Python कोड चल रहा है (0 AI)..."):
+                try:
+                    run_python_code_and_export(user_py_code)
+                except Exception as exc:
+                    st.error(f"Python एरर: {exc}")
+
 with tab_mem:
-    st.caption(f"Stored in `{firm_dir / 'rules.json'}`")
+    st.caption(f"Stored in `{firm_dir / 'rules.json'}` (Streamlit Cloud restart होने पर रीसेट हो जाता है)")
     cutoff_val = st.text_input("Cutoff Date", value=firm_rules.get("cutoff_date", ""))
     notes_val = st.text_area("Firm Notes", value=firm_rules.get("notes", ""), height=100)
     if st.button("Save Firm Memory", type="primary"):
-        save_firm_rules(firm_dir, {**firm_rules, "firm_name": selected_firm, "cutoff_date": cutoff_val.strip(), "notes": notes_val.strip()})
+        save_firm_rules(
+            firm_dir,
+            {**firm_rules, "firm_name": selected_firm, "cutoff_date": cutoff_val.strip(), "notes": notes_val.strip()},
+        )
         st.success("Saved!")
         st.rerun()
