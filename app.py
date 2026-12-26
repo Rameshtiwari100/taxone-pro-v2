@@ -595,7 +595,7 @@ def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
     if any(k in c for k in ["challan", "dc", "delivery"]):
         return "Challan Reconciliation"
     cols = " ".join(str(x) for x in list(df_a.columns) + list(df_b.columns)).lower()
-    if "gstin" in cols or "gstr" in cols or "igst" in cols:
+    if "gstin of supplier" in cols or "gstr" in cols:
         return "GSTR-2B vs Books"
     if any(k in cols for k in ["withdrawal", "deposit", "utr", "chq", "cheque", "balance"]):
         return "Bank Reconciliation"
@@ -707,162 +707,319 @@ def run_single_file_python_summary(filename: str, raw_bytes: bytes, prompt_text:
 
 
 def run_reconciliation(name_a: str, bytes_a: bytes, name_b: str, bytes_b: bytes, quick_cmd: str):
-    """Side-by-side GSTR-2B vs Books / Purchase Register reconciliation with live Excel formulas."""
+    """Auto-switches between GSTR-2B side-by-side reco and Party Ledger / Bank reco (0 AI tokens)."""
     df_a_raw, mode_a = load_bytes_file(name_a, bytes_a, quick_cmd)
     df_b_raw, mode_b = load_bytes_file(name_b, bytes_b, quick_cmd)
     reco_mode = detect_mode(quick_cmd, df_a_raw, df_b_raw)
 
     cols_a = " ".join(str(c).lower() for c in df_a_raw.columns)
     cols_b = " ".join(str(c).lower() for c in df_b_raw.columns)
-    if (
-        "gstr" in name_b.lower()
+    is_gstr2b_reco = (
+        "gstr" in name_a.lower()
+        or "2b" in name_a.lower()
+        or "gstr" in name_b.lower()
         or "2b" in name_b.lower()
+        or "gstin of supplier" in cols_a
         or "gstin of supplier" in cols_b
-    ) and not ("gstr" in name_a.lower() or "2b" in name_a.lower()):
-        df_2b_raw, name_2b, df_bk_raw, name_bk = df_b_raw, name_b, df_a_raw, name_a
-    else:
-        df_2b_raw, name_2b, df_bk_raw, name_bk = df_a_raw, name_a, df_b_raw, name_b
+        or reco_mode == "GSTR-2B vs Books"
+    )
 
-    def extract_gst_cols(df: pd.DataFrame) -> pd.DataFrame:
+    # ------------------------------------------------------------------
+    # MODE 1: GSTR-2B vs Books (Side-by-Side with live Excel formulas)
+    # ------------------------------------------------------------------
+    if is_gstr2b_reco:
+        if (
+            "gstr" in name_b.lower()
+            or "2b" in name_b.lower()
+            or "gstin of supplier" in cols_b
+        ) and not ("gstr" in name_a.lower() or "2b" in name_a.lower()):
+            df_2b_raw, name_2b, df_bk_raw, name_bk = df_b_raw, name_b, df_a_raw, name_a
+        else:
+            df_2b_raw, name_2b, df_bk_raw, name_bk = df_a_raw, name_a, df_b_raw, name_b
+
+        def extract_gst_cols(df: pd.DataFrame) -> pd.DataFrame:
+            cl = {c: str(c).lower().strip() for c in df.columns}
+
+            def pick(keys):
+                for c, lc in cl.items():
+                    if any(k in lc for k in keys) and not lc.endswith("_1") and not lc.endswith("_2"):
+                        return c
+                return None
+
+            c_gstin = pick(["gstin/uin", "gstin of supplier", "gstin"])
+            c_party = pick(["trade/legal", "particulars", "party", "supplier", "name"])
+            c_inv = pick(["invoice number", "voucher no", "inv", "bill no", "vch", "ref"])
+            c_date = pick(["invoice date", "date", "dt"])
+            c_inv_val = pick(["invoice value", "gross total"])
+            c_taxable = pick(["taxable value", "taxable", "value"])
+            c_igst = pick(["integrated tax", "igst"])
+            c_cgst = pick(["central tax", "cgst"])
+            c_sgst = pick(["state/ut tax", "sgst"])
+
+            out = pd.DataFrame(index=df.index)
+            out["gstin"] = df[c_gstin].fillna("").astype(str).map(norm_text).str.upper() if c_gstin else ""
+            out["party"] = df[c_party].fillna("").astype(str).map(norm_text) if c_party else ""
+            out["inv_no"] = df[c_inv].fillna("").astype(str).map(norm_text) if c_inv else ""
+            out["inv_key"] = out["inv_no"].map(lambda x: re.sub(r"[^A-Z0-9]", "", x.upper()))
+            out["date"] = df[c_date].fillna("").astype(str).map(norm_text) if c_date else ""
+            out["inv_val"] = df[c_inv_val].map(parse_num).round(2) if c_inv_val else 0.0
+            out["taxable"] = df[c_taxable].map(parse_num).round(2) if c_taxable else 0.0
+            out["igst"] = df[c_igst].map(parse_num).round(2) if c_igst else 0.0
+            out["cgst"] = df[c_cgst].map(parse_num).round(2) if c_cgst else 0.0
+            out["sgst"] = df[c_sgst].map(parse_num).round(2) if c_sgst else 0.0
+            out["match_key"] = [
+                f"{g}|{k}" if (g and k) else (k if k else f"{p}|{t}")
+                for g, k, p, t in zip(out["gstin"], out["inv_key"], out["party"].str.upper(), out["taxable"])
+            ]
+            out = out[(out["party"].ne("")) | (out["gstin"].ne("")) | (out["inv_no"].ne(""))].copy()
+            return out
+
+        g2b = extract_gst_cols(df_2b_raw)
+        gbk = extract_gst_cols(df_bk_raw)
+
+        agg_spec = {
+            "gstin": "first", "party": "first", "inv_no": "first", "date": "first",
+            "inv_val": "sum", "taxable": "sum", "igst": "sum", "cgst": "sum", "sgst": "sum",
+        }
+        g2b_grp = g2b.groupby("match_key", as_index=False).agg(agg_spec)
+        gbk_grp = gbk.groupby("match_key", as_index=False).agg(agg_spec)
+        m = pd.merge(g2b_grp, gbk_grp, on="match_key", how="outer", suffixes=("_2b", "_bk"))
+
+        rows_out = []
+        for _, r in m.iterrows():
+            has_2b = pd.notna(r.get("gstin_2b")) or pd.notna(r.get("inv_no_2b"))
+            has_bk = pd.notna(r.get("gstin_bk")) or pd.notna(r.get("inv_no_bk"))
+            t_2b = float(r["taxable_2b"]) if pd.notna(r.get("taxable_2b")) else 0.0
+            i_2b = float(r["igst_2b"]) if pd.notna(r.get("igst_2b")) else 0.0
+            c_2b = float(r["cgst_2b"]) if pd.notna(r.get("cgst_2b")) else 0.0
+            s_2b = float(r["sgst_2b"]) if pd.notna(r.get("sgst_2b")) else 0.0
+            t_bk = float(r["taxable_bk"]) if pd.notna(r.get("taxable_bk")) else 0.0
+            i_bk = float(r["igst_bk"]) if pd.notna(r.get("igst_bk")) else 0.0
+            c_bk = float(r["cgst_bk"]) if pd.notna(r.get("cgst_bk")) else 0.0
+            s_bk = float(r["sgst_bk"]) if pd.notna(r.get("sgst_bk")) else 0.0
+            d_val = round(t_bk - t_2b, 2)
+            d_igst = round(i_bk - i_2b, 2)
+            d_cgst = round(c_bk - c_2b, 2)
+            d_sgst = round(s_bk - s_2b, 2)
+
+            if has_2b and not has_bk:
+                status = "bill not in books (Only 2B)"
+            elif has_bk and not has_2b:
+                status = "bill not uplod (Only Books)"
+            elif abs(d_val) < 0.01 and abs(d_igst) < 0.01 and abs(d_cgst) < 0.01 and abs(d_sgst) < 0.01:
+                status = "Matched"
+            else:
+                status = f"Diff (Val:{d_val:+.2f}, IGST:{d_igst:+.2f}, CGST:{d_cgst:+.2f}, SGST:{d_sgst:+.2f})"
+
+            rows_out.append({
+                "2B_GSTIN": r.get("gstin_2b", "") if has_2b else "",
+                "2B_Party": r.get("party_2b", "") if has_2b else "",
+                "2B_Invoice_No": r.get("inv_no_2b", "") if has_2b else "",
+                "2B_Date": r.get("date_2b", "") if has_2b else "",
+                "2B_Invoice_Value": round(float(r["inv_val_2b"]), 2) if (has_2b and pd.notna(r.get("inv_val_2b"))) else 0.0,
+                "2B_Taxable": round(t_2b, 2),
+                "2B_IGST": round(i_2b, 2),
+                "2B_CGST": round(c_2b, 2),
+                "2B_SGST": round(s_2b, 2),
+                "Status / Remark": status,
+                "Books_Date": r.get("date_bk", "") if has_bk else "",
+                "Books_Particulars": r.get("party_bk", "") if has_bk else "",
+                "Books_Voucher_No": r.get("inv_no_bk", "") if has_bk else "",
+                "Books_GSTIN": r.get("gstin_bk", "") if has_bk else "",
+                "Books_Taxable": round(t_bk, 2),
+                "Books_IGST": round(i_bk, 2),
+                "Books_CGST": round(c_bk, 2),
+                "Books_SGST": round(s_bk, 2),
+                "Diff_Value": d_val,
+                "Diff_IGST": d_igst,
+                "Diff_CGST": d_cgst,
+                "Diff_SGST": d_sgst,
+            })
+
+        reco_df = pd.DataFrame(rows_out)
+        if reco_df.empty:
+            st.warning("GSTR-2B ya Books mein valid rows nahi mili. Neeche raw data dekhein:")
+            st.dataframe(df_2b_raw.head(20), use_container_width=True)
+            st.dataframe(df_bk_raw.head(20), use_container_width=True)
+            return
+
+        matched_cnt = int((reco_df["Status / Remark"] == "Matched").sum())
+        diff_cnt = len(reco_df) - matched_cnt
+        st.success(
+            f"Auto Mode: **GSTR-2B vs Books** | 2B: `{name_2b}` | Books: `{name_bk}` | "
+            f"Matched: **{matched_cnt}** | Diff/Missing: **{diff_cnt}** (**0 AI tokens**)"
+        )
+        t1, t2, t3, t4 = st.tabs(["All (Side-by-Side)", "Mismatch / Diff", "Only in 2B / Books", "Matched"])
+        t1.dataframe(reco_df, use_container_width=True)
+        t2.dataframe(reco_df[reco_df["Status / Remark"].str.startswith("Diff")], use_container_width=True)
+        t3.dataframe(reco_df[reco_df["Status / Remark"].str.contains("Only")], use_container_width=True)
+        t4.dataframe(reco_df[reco_df["Status / Remark"] == "Matched"], use_container_width=True)
+
+        out_buf = io.BytesIO()
+        with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+            reco_df.to_excel(writer, sheet_name="2B_vs_Books_Reco", index=False)
+            df_2b_raw.to_excel(writer, sheet_name="GSTR_2B_Raw", index=False)
+            df_bk_raw.to_excel(writer, sheet_name="Books_Raw", index=False)
+            style_workbook(writer)
+            ws = writer.sheets["2B_vs_Books_Reco"]
+            for row_idx in range(2, len(reco_df) + 2):
+                ws[f"S{row_idx}"] = f"=ROUND(O{row_idx}-F{row_idx},2)"
+                ws[f"T{row_idx}"] = f"=ROUND(P{row_idx}-G{row_idx},2)"
+                ws[f"U{row_idx}"] = f"=ROUND(Q{row_idx}-H{row_idx},2)"
+                ws[f"V{row_idx}"] = f"=ROUND(R{row_idx}-I{row_idx},2)"
+        out_name = f"{safe_name(selected_firm)}_2B_vs_Books_Reco_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        st.download_button(
+            f"📥 Download Excel ({out_name})",
+            data=out_buf.getvalue(),
+            file_name=out_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # MODE 2: Party Ledger / Bank Reconciliation (works on messy PDFs)
+    # ------------------------------------------------------------------
+    def extract_ledger_rows(df: pd.DataFrame) -> pd.DataFrame:
+        date_pat = re.compile(
+            r"\b\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}\b|\b\d{1,2}[- ](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[- ]\d{2,4}\b",
+            re.I,
+        )
+        num_pat = re.compile(r"\b\d{1,3}(?:,\d{2,3})*\.\d{2}\b|\b\d{2,}\.\d{1,2}\b")
         cl = {c: str(c).lower().strip() for c in df.columns}
 
         def pick(keys):
             for c, lc in cl.items():
-                if any(k in lc for k in keys) and not lc.endswith("_1") and not lc.endswith("_2"):
+                if any(k in lc for k in keys):
                     return c
             return None
 
-        c_gstin = pick(["gstin/uin", "gstin of supplier", "gstin"])
-        c_party = pick(["trade/legal", "particulars", "party", "supplier", "name"])
-        c_inv = pick(["invoice number", "voucher no", "inv", "bill no", "vch", "ref"])
-        c_date = pick(["invoice date", "date", "dt"])
-        c_inv_val = pick(["invoice value", "gross total"])
-        c_taxable = pick(["taxable value", "taxable", "value"])
-        c_igst = pick(["integrated tax", "igst"])
-        c_cgst = pick(["central tax", "cgst"])
-        c_sgst = pick(["state/ut tax", "sgst"])
+        c_date = pick(["date", "dt"])
+        c_part = pick(["particular", "narration", "desc", "details", "party", "name"])
+        c_vch = pick(["vch", "voucher", "ref", "inv", "bill", "doc"])
+        c_dr = pick(["debit", "dr", "withdrawal", "payment"])
+        c_cr = pick(["credit", "cr", "deposit", "receipt"])
+        c_amt = pick(["amount", "amt", "total", "value"])
 
-        out = pd.DataFrame(index=df.index)
-        out["gstin"] = df[c_gstin].fillna("").astype(str).map(norm_text).str.upper() if c_gstin else ""
-        out["party"] = df[c_party].fillna("").astype(str).map(norm_text) if c_party else ""
-        out["inv_no"] = df[c_inv].fillna("").astype(str).map(norm_text) if c_inv else ""
-        out["inv_key"] = out["inv_no"].map(lambda x: re.sub(r"[^A-Z0-9]", "", x.upper()))
-        out["date"] = df[c_date].fillna("").astype(str).map(norm_text) if c_date else ""
-        out["inv_val"] = df[c_inv_val].map(parse_num).round(2) if c_inv_val else 0.0
-        out["taxable"] = df[c_taxable].map(parse_num).round(2) if c_taxable else 0.0
-        out["igst"] = df[c_igst].map(parse_num).round(2) if c_igst else 0.0
-        out["cgst"] = df[c_cgst].map(parse_num).round(2) if c_cgst else 0.0
-        out["sgst"] = df[c_sgst].map(parse_num).round(2) if c_sgst else 0.0
+        parsed = []
+        for _, row in df.iterrows():
+            blob = " ".join(norm_text(x) for x in row.tolist() if norm_text(x))
+            if not blob:
+                continue
+            d_val = norm_text(row[c_date]) if c_date else ""
+            if not d_val:
+                dm = date_pat.search(blob)
+                d_val = dm.group(0) if dm else ""
 
-        out["match_key"] = [
-            f"{g}|{k}" if (g and k) else (k if k else f"{p}|{t}")
-            for g, k, p, t in zip(out["gstin"], out["inv_key"], out["party"].str.upper(), out["taxable"])
-        ]
-        out = out[(out["party"].ne("")) | (out["gstin"].ne("")) | (out["inv_no"].ne(""))].copy()
-        return out
+            p_val = norm_text(row[c_part]) if c_part else blob[:80]
+            v_val = norm_text(row[c_vch]) if c_vch else ""
 
-    g2b = extract_gst_cols(df_2b_raw)
-    gbk = extract_gst_cols(df_bk_raw)
+            dr_val = abs(parse_num(row[c_dr])) if c_dr else 0.0
+            cr_val = abs(parse_num(row[c_cr])) if c_cr else 0.0
+            if dr_val == 0.0 and cr_val == 0.0 and c_amt:
+                amt_raw = parse_num(row[c_amt])
+                if "cr" in blob.lower() and "dr" not in blob.lower():
+                    cr_val = abs(amt_raw)
+                else:
+                    dr_val = abs(amt_raw)
+            if dr_val == 0.0 and cr_val == 0.0:
+                nums = [parse_num(x) for x in num_pat.findall(blob)]
+                nums = [n for n in nums if n > 0]
+                if nums:
+                    if "cr" in blob.lower() and "dr" not in blob.lower():
+                        cr_val = nums[-1]
+                    else:
+                        dr_val = nums[-1]
 
-    agg_spec = {
-        "gstin": "first",
-        "party": "first",
-        "inv_no": "first",
-        "date": "first",
-        "inv_val": "sum",
-        "taxable": "sum",
-        "igst": "sum",
-        "cgst": "sum",
-        "sgst": "sum",
-    }
-    g2b_grp = g2b.groupby("match_key", as_index=False).agg(agg_spec)
-    gbk_grp = gbk.groupby("match_key", as_index=False).agg(agg_spec)
+            if dr_val > 0 or cr_val > 0:
+                net_amt = round(dr_val - cr_val, 2)
+                parsed.append({
+                    "date": d_val,
+                    "particulars": p_val,
+                    "ref_no": re.sub(r"[^A-Z0-9/-]", "", v_val.upper()),
+                    "debit": round(dr_val, 2),
+                    "credit": round(cr_val, 2),
+                    "abs_amount": round(max(dr_val, cr_val), 2),
+                    "net_amount": net_amt,
+                })
+        return pd.DataFrame(parsed)
 
-    m = pd.merge(g2b_grp, gbk_grp, on="match_key", how="outer", suffixes=("_2b", "_bk"))
+    la = extract_ledger_rows(df_a_raw)
+    lb = extract_ledger_rows(df_b_raw)
 
+    if la.empty and lb.empty:
+        st.warning("Dono Ledger PDFs mein Amount/Date rows seedha nahi mili. Neeche raw data dikh raha hai:")
+        c1, c2 = st.columns(2)
+        c1.caption(f"File A: `{name_a}` ({mode_a})")
+        c1.dataframe(df_a_raw.head(30), use_container_width=True)
+        c2.caption(f"File B: `{name_b}` ({mode_b})")
+        c2.dataframe(df_b_raw.head(30), use_container_width=True)
+        return
+
+    lb_used = set()
     rows_out = []
-    for _, r in m.iterrows():
-        has_2b = pd.notna(r.get("gstin_2b")) or pd.notna(r.get("inv_no_2b"))
-        has_bk = pd.notna(r.get("gstin_bk")) or pd.notna(r.get("inv_no_bk"))
-
-        t_2b = float(r["taxable_2b"]) if pd.notna(r.get("taxable_2b")) else 0.0
-        i_2b = float(r["igst_2b"]) if pd.notna(r.get("igst_2b")) else 0.0
-        c_2b = float(r["cgst_2b"]) if pd.notna(r.get("cgst_2b")) else 0.0
-        s_2b = float(r["sgst_2b"]) if pd.notna(r.get("sgst_2b")) else 0.0
-
-        t_bk = float(r["taxable_bk"]) if pd.notna(r.get("taxable_bk")) else 0.0
-        i_bk = float(r["igst_bk"]) if pd.notna(r.get("igst_bk")) else 0.0
-        c_bk = float(r["cgst_bk"]) if pd.notna(r.get("cgst_bk")) else 0.0
-        s_bk = float(r["sgst_bk"]) if pd.notna(r.get("sgst_bk")) else 0.0
-
-        d_val = round(t_bk - t_2b, 2)
-        d_igst = round(i_bk - i_2b, 2)
-        d_cgst = round(c_bk - c_2b, 2)
-        d_sgst = round(s_bk - s_2b, 2)
-
-        if has_2b and not has_bk:
-            status = "bill not in books (Only 2B)"
-        elif has_bk and not has_2b:
-            status = "bill not uplod (Only Books)"
-        elif abs(d_val) < 0.01 and abs(d_igst) < 0.01 and abs(d_cgst) < 0.01 and abs(d_sgst) < 0.01:
-            status = "Matched"
+    for _, ra in la.iterrows():
+        best_j = None
+        for j, rb in lb.iterrows():
+            if j in lb_used:
+                continue
+            if abs(ra["abs_amount"] - rb["abs_amount"]) < 0.01:
+                best_j = j
+                break
+        if best_j is not None:
+            rb = lb.loc[best_j]
+            lb_used.add(best_j)
+            diff = round(ra["abs_amount"] - rb["abs_amount"], 2)
+            rows_out.append({
+                "A_Date": ra["date"], "A_Particulars": ra["particulars"], "A_Ref": ra["ref_no"],
+                "A_Debit": ra["debit"], "A_Credit": ra["credit"],
+                "Status / Remark": "Matched",
+                "B_Date": rb["date"], "B_Particulars": rb["particulars"], "B_Ref": rb["ref_no"],
+                "B_Debit": rb["debit"], "B_Credit": rb["credit"],
+                "Diff_Amount": diff,
+            })
         else:
-            status = f"Diff (Val:{d_val:+.2f}, IGST:{d_igst:+.2f}, CGST:{d_cgst:+.2f}, SGST:{d_sgst:+.2f})"
+            rows_out.append({
+                "A_Date": ra["date"], "A_Particulars": ra["particulars"], "A_Ref": ra["ref_no"],
+                "A_Debit": ra["debit"], "A_Credit": ra["credit"],
+                "Status / Remark": f"Only in {name_a}",
+                "B_Date": "", "B_Particulars": "", "B_Ref": "", "B_Debit": 0.0, "B_Credit": 0.0,
+                "Diff_Amount": ra["abs_amount"],
+            })
 
-        rows_out.append({
-            "2B_GSTIN": r.get("gstin_2b", "") if has_2b else "",
-            "2B_Party": r.get("party_2b", "") if has_2b else "",
-            "2B_Invoice_No": r.get("inv_no_2b", "") if has_2b else "",
-            "2B_Date": r.get("date_2b", "") if has_2b else "",
-            "2B_Invoice_Value": round(float(r["inv_val_2b"]), 2) if (has_2b and pd.notna(r.get("inv_val_2b"))) else 0.0,
-            "2B_Taxable": round(t_2b, 2),
-            "2B_IGST": round(i_2b, 2),
-            "2B_CGST": round(c_2b, 2),
-            "2B_SGST": round(s_2b, 2),
-            "Status / Remark": status,
-            "Books_Date": r.get("date_bk", "") if has_bk else "",
-            "Books_Particulars": r.get("party_bk", "") if has_bk else "",
-            "Books_Voucher_No": r.get("inv_no_bk", "") if has_bk else "",
-            "Books_GSTIN": r.get("gstin_bk", "") if has_bk else "",
-            "Books_Taxable": round(t_bk, 2),
-            "Books_IGST": round(i_bk, 2),
-            "Books_CGST": round(c_bk, 2),
-            "Books_SGST": round(s_bk, 2),
-            "Diff_Value": d_val,
-            "Diff_IGST": d_igst,
-            "Diff_CGST": d_cgst,
-            "Diff_SGST": d_sgst,
-        })
+    for j, rb in lb.iterrows():
+        if j not in lb_used:
+            rows_out.append({
+                "A_Date": "", "A_Particulars": "", "A_Ref": "", "A_Debit": 0.0, "A_Credit": 0.0,
+                "Status / Remark": f"Only in {name_b}",
+                "B_Date": rb["date"], "B_Particulars": rb["particulars"], "B_Ref": rb["ref_no"],
+                "B_Debit": rb["debit"], "B_Credit": rb["credit"],
+                "Diff_Amount": -rb["abs_amount"],
+            })
 
     reco_df = pd.DataFrame(rows_out)
     matched_cnt = int((reco_df["Status / Remark"] == "Matched").sum())
-    diff_cnt = len(reco_df) - matched_cnt
+    unmatched_cnt = len(reco_df) - matched_cnt
     st.success(
-        f"Auto Mode: **{reco_mode}** | 2B: `{name_2b}` | Books: `{name_bk}` | "
-        f"Matched: **{matched_cnt}** | Action Needed / Diff: **{diff_cnt}** (**0 AI tokens**)"
+        f"Auto Mode: **{reco_mode}** | A: `{name_a}` ({len(la)} rows) | B: `{name_b}` ({len(lb)} rows) | "
+        f"Matched: **{matched_cnt}** | Only in A/B: **{unmatched_cnt}** (**0 AI tokens**)"
     )
 
-    t1, t2, t3, t4 = st.tabs(["All (Side-by-Side)", "Mismatch / Diff", "Only in 2B / Books", "Matched"])
+    t1, t2, t3 = st.tabs(["All (Side-by-Side)", "Unmatched (Only in A / B)", "Matched"])
     t1.dataframe(reco_df, use_container_width=True)
-    t2.dataframe(reco_df[reco_df["Status / Remark"].str.startswith("Diff")], use_container_width=True)
-    t3.dataframe(reco_df[reco_df["Status / Remark"].str.contains("Only")], use_container_width=True)
-    t4.dataframe(reco_df[reco_df["Status / Remark"] == "Matched"], use_container_width=True)
+    t2.dataframe(reco_df[reco_df["Status / Remark"] != "Matched"], use_container_width=True)
+    t3.dataframe(reco_df[reco_df["Status / Remark"] == "Matched"], use_container_width=True)
 
     out_buf = io.BytesIO()
     with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
-        reco_df.to_excel(writer, sheet_name="2B_vs_Books_Reco", index=False)
-        df_2b_raw.to_excel(writer, sheet_name="GSTR_2B_Raw", index=False)
-        df_bk_raw.to_excel(writer, sheet_name="Books_Raw", index=False)
+        reco_df.to_excel(writer, sheet_name="Ledger_Reco", index=False)
+        reco_df[reco_df["Status / Remark"] != "Matched"].to_excel(writer, sheet_name="Unmatched", index=False)
+        reco_df[reco_df["Status / Remark"] == "Matched"].to_excel(writer, sheet_name="Matched", index=False)
+        df_a_raw.to_excel(writer, sheet_name="File_A_Raw", index=False)
+        df_b_raw.to_excel(writer, sheet_name="File_B_Raw", index=False)
         style_workbook(writer)
 
-        ws = writer.sheets["2B_vs_Books_Reco"]
-        for row_idx in range(2, len(reco_df) + 2):
-            ws[f"S{row_idx}"] = f"=ROUND(O{row_idx}-F{row_idx},2)"
-            ws[f"T{row_idx}"] = f"=ROUND(P{row_idx}-G{row_idx},2)"
-            ws[f"U{row_idx}"] = f"=ROUND(Q{row_idx}-H{row_idx},2)"
-            ws[f"V{row_idx}"] = f"=ROUND(R{row_idx}-I{row_idx},2)"
-
-    out_name = f"{safe_name(selected_firm)}_2B_vs_Books_Reco_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    out_name = f"{safe_name(selected_firm)}_Ledger_Reco_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
     st.download_button(
         f"📥 Download Excel ({out_name})",
         data=out_buf.getvalue(),
@@ -952,7 +1109,7 @@ with tab_smart:
             "- तीनों फाइल को एक साथ कर दो (एक ही शीट में जुड़ जाएँगी)\n"
             "- excel me bana do (हर फ़ाइल की अलग शीट)\n"
             "- b2b party wise summary\n"
-            "- 2b reconciliation / match both files"
+            "- 2b reconciliation / dono ledger ka milan karo"
         ),
         height=100,
         key="ai_prompt",
@@ -1028,9 +1185,9 @@ with tab_smart:
 
 with tab_reco:
     u1, u2, u3 = st.columns([2, 2, 1])
-    file_a = u1.file_uploader("File A (GSTR-2B या Books)", type=list(x.lstrip(".") for x in SUPPORTED_EXTS))
-    file_b = u2.file_uploader("File B (Books या GSTR-2B)", type=list(x.lstrip(".") for x in SUPPORTED_EXTS))
-    upload_cmd = u3.text_input("Mode (optional)", placeholder="2b / bank")
+    file_a = u1.file_uploader("File A (GSTR-2B / Ledger / Books)", type=list(x.lstrip(".") for x in SUPPORTED_EXTS))
+    file_b = u2.file_uploader("File B (Books / Party Ledger / Bank)", type=list(x.lstrip(".") for x in SUPPORTED_EXTS))
+    upload_cmd = u3.text_input("Mode (optional)", placeholder="2b / ledger / bank")
     if file_a and file_b and st.button("Run Side-by-Side Reconciliation (0 AI)", type="primary", use_container_width=True):
         try:
             run_reconciliation(file_a.name, file_a.getvalue(), file_b.name, file_b.getvalue(), upload_cmd)
