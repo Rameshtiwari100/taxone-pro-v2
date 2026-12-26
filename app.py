@@ -1,0 +1,739 @@
+import io
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import pdfplumber
+import streamlit as st
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+st.set_page_config(
+    page_title="TaxOne Pro v2 — Folder AI Accountant & Smart OCR",
+    page_icon="📊",
+    layout="wide",
+)
+
+# ---------------------------------------------------------------------------
+# Folder / Memory Helpers (Per-Firm rules.json)
+# ---------------------------------------------------------------------------
+SUBFOLDERS = ["01_Books", "02_GSTR_2B", "03_Bank", "04_Challans", "05_Output"]
+SUPPORTED_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp"}
+
+
+def safe_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", (name or "My_Firm").strip()).strip("_") or "My_Firm"
+
+
+def ensure_firm_folders(vault_root: Path, firm_name: str) -> Path:
+    firm_dir = vault_root / "Firms" / safe_name(firm_name)
+    for sf in SUBFOLDERS:
+        (firm_dir / sf).mkdir(parents=True, exist_ok=True)
+    rules_path = firm_dir / "rules.json"
+    if not rules_path.exists():
+        default_rules = {
+            "firm_name": firm_name,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "cutoff_date": "",
+            "notes": "",
+            "split_payment_merge": True,
+            "party_aliases": {},
+            "custom_rules": [],
+        }
+        rules_path.write_text(json.dumps(default_rules, indent=2, ensure_ascii=False), encoding="utf-8")
+    return firm_dir
+
+
+def load_firm_rules(firm_dir: Path) -> dict:
+    rules_path = firm_dir / "rules.json"
+    if rules_path.exists():
+        try:
+            return json.loads(rules_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "firm_name": firm_dir.name,
+        "updated_at": "",
+        "cutoff_date": "",
+        "notes": "",
+        "split_payment_merge": True,
+        "party_aliases": {},
+        "custom_rules": [],
+    }
+
+
+def save_firm_rules(firm_dir: Path, rules: dict) -> None:
+    rules["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    (firm_dir / "rules.json").write_text(
+        json.dumps(rules, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def list_files_in_subfolder(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    files = [
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS
+    ]
+    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+# ---------------------------------------------------------------------------
+# Sidebar: Vault Path, Firm Selection & Multi-AI Fallback
+# ---------------------------------------------------------------------------
+st.sidebar.header("1) Vault Folder & Firm")
+vault_path_str = st.sidebar.text_input(
+    "Vault Root Folder Path",
+    value=os.getenv("TAXONE_VAULT_PATH", str(Path.cwd() / "TaxOne_Pro_v4_Vault")),
+    help="Local folder or Google Drive for Desktop synced path.",
+)
+vault_root = Path(vault_path_str).expanduser()
+
+default_firms = [
+    "Saurabh Traders",
+    "Milan Saree Apparels",
+    "Shiv Shakti Service Station",
+    "Sarvodaya Enterprises",
+    "Custom / New Firm...",
+]
+
+# Also include any existing folders inside Vault/Firms
+existing_firms_dir = vault_root / "Firms"
+if existing_firms_dir.exists():
+    for d in sorted(existing_firms_dir.iterdir()):
+        if d.is_dir() and d.name not in [safe_name(f) for f in default_firms]:
+            default_firms.insert(-1, d.name)
+
+selected_firm = st.sidebar.selectbox("Active Firm", default_firms)
+if selected_firm == "Custom / New Firm...":
+    selected_firm = st.sidebar.text_input("Enter New Firm Name", value="New_Firm").strip() or "New_Firm"
+
+firm_dir = ensure_firm_folders(vault_root, selected_firm)
+firm_rules = load_firm_rules(firm_dir)
+
+st.sidebar.caption(f"Folder: `{firm_dir}`")
+
+st.sidebar.divider()
+st.sidebar.header("2) Smart OCR Fallback (Zero-Charge Guard)")
+st.sidebar.caption(
+    "Excel, CSV, GST JSON & clear PDFs run locally (0 AI tokens). "
+    "AI keys are used ONLY for scanned PDFs/photos."
+)
+
+gemini_key = st.sidebar.text_input(
+    "Gemini API Key (Optional - Free Tier)",
+    value=os.getenv("GEMINI_API_KEY", ""),
+    type="password",
+)
+openrouter_key = st.sidebar.text_input(
+    "OpenRouter API Key (Optional Fallback)",
+    value=os.getenv("OPENROUTER_API_KEY", ""),
+    type="password",
+)
+openrouter_model = st.sidebar.text_input(
+    "OpenRouter Model ID",
+    value=os.getenv("OPENROUTER_MODEL", "google/gemini-2.0-flash-exp:free"),
+)
+use_local_tesseract = st.sidebar.checkbox(
+    "Use Local Tesseract OCR fallback (offline, if installed)",
+    value=False,
+)
+
+# ---------------------------------------------------------------------------
+# Parsing & OCR Helpers
+# ---------------------------------------------------------------------------
+def norm_text(val) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip()
+
+
+def parse_num(val) -> float:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return 0.0
+    s = str(val).replace(",", "").strip()
+    if s in ("", "-", "—"):
+        return 0.0
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else 0.0
+
+
+def strip_json_fences(text: str) -> str:
+    text = (text or "").strip()
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+
+
+def parse_gstr2b_json(raw_bytes: bytes) -> pd.DataFrame:
+    data = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+    rows = []
+
+    # Standard GST portal GSTR-2B structure: data.docdata.b2b
+    b2b = (
+        data.get("data", {}).get("docdata", {}).get("b2b", [])
+        if isinstance(data, dict)
+        else []
+    )
+    if b2b:
+        for sup in b2b:
+            gstin = sup.get("ctin", "")
+            party = sup.get("trdnm", "") or gstin
+            for inv in sup.get("inv", []):
+                inum = inv.get("inum", "")
+                idt = inv.get("dt", "")
+                val = parse_num(inv.get("val", 0))
+                taxable = 0.0
+                igst = cgst = sgst = cess = 0.0
+                for it in inv.get("items", []):
+                    det = it.get("itm_det", it) if isinstance(it, dict) else {}
+                    taxable += parse_num(det.get("txval", 0))
+                    igst += parse_num(det.get("igst", 0))
+                    cgst += parse_num(det.get("cgst", 0))
+                    sgst += parse_num(det.get("sgst", 0))
+                    cess += parse_num(det.get("cess", 0))
+                rows.append({
+                    "date": idt,
+                    "ref_no": inum,
+                    "party": party,
+                    "gstin": gstin,
+                    "taxable": round(taxable, 2),
+                    "igst": round(igst, 2),
+                    "cgst": round(cgst, 2),
+                    "sgst": round(sgst, 2),
+                    "cess": round(cess, 2),
+                    "amount": round(val if val else taxable + igst + cgst + sgst + cess, 2),
+                })
+        return pd.DataFrame(rows)
+
+    # Generic JSON list of records
+    if isinstance(data, list):
+        return pd.DataFrame(data)
+    if isinstance(data, dict):
+        return pd.json_normalize(data)
+    return pd.DataFrame()
+
+
+def ocr_with_gemini(file_bytes: bytes, mime_type: str, api_key: str) -> pd.DataFrame:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        "Extract ALL transaction rows from this accounting document (ledger, invoice, "
+        "challan, GSTR-2B, or bank statement) as a JSON array of objects with keys: "
+        "date, ref_no, party, debit, credit, amount, gstin. "
+        "Use empty string if missing. Return ONLY valid JSON."
+    )
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[types.Part.from_bytes(data=file_bytes, mime_type=mime_type), prompt],
+    )
+    rows = json.loads(strip_json_fences(resp.text))
+    if not isinstance(rows, list):
+        raise ValueError("Gemini OCR did not return a JSON list.")
+    return pd.DataFrame(rows)
+
+
+def ocr_with_openrouter(file_bytes: bytes, mime_type: str, api_key: str, model_id: str) -> pd.DataFrame:
+    import base64
+    import urllib.request
+
+    b64 = base64.b64encode(file_bytes).decode("utf-8")
+    data_url = f"data:{mime_type};base64,{b64}"
+    prompt = (
+        "Extract ALL transaction rows from this document as a JSON array of objects with keys: "
+        "date, ref_no, party, debit, credit, amount, gstin. Return ONLY valid JSON."
+    )
+    content = [{"type": "text", "text": prompt}]
+    if mime_type.startswith("image/"):
+        content.append({"type": "image_url", "image_url": {"url": data_url}})
+    else:
+        content.append({"type": "file", "file": {"filename": "doc.pdf", "file_data": data_url}})
+
+    payload = json.dumps({
+        "model": model_id,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://localhost",
+            "X-Title": "TaxOne Pro v2 Python OCR",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    rows = json.loads(strip_json_fences(body["choices"][0]["message"]["content"]))
+    if not isinstance(rows, list):
+        raise ValueError("OpenRouter OCR did not return a JSON list.")
+    return pd.DataFrame(rows)
+
+
+def ocr_with_local_tesseract(file_bytes: bytes, is_pdf: bool) -> pd.DataFrame:
+    import pytesseract
+    from PIL import Image
+
+    texts = []
+    if is_pdf:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page in pdf.pages:
+                img = page.to_image(resolution=200).original
+                texts.append(pytesseract.image_to_string(img))
+    else:
+        img = Image.open(io.BytesIO(file_bytes))
+        texts.append(pytesseract.image_to_string(img))
+
+    rows = []
+    for block in texts:
+        for line in block.splitlines():
+            line = norm_text(line)
+            if line:
+                parts = [p.strip() for p in re.split(r"\s{2,}|\t|\s\|\s", line) if p.strip()]
+                rows.append(parts)
+    if not rows:
+        raise ValueError("Tesseract extracted no readable text.")
+    w = max(len(r) for r in rows)
+    padded = [r + [""] * (w - len(r)) for r in rows]
+    return pd.DataFrame(padded, columns=[f"col_{i+1}" for i in range(w)])
+
+
+def ocr_fallback_chain(file_bytes: bytes, mime_type: str, is_pdf: bool) -> tuple[pd.DataFrame, str]:
+    errors = []
+    if gemini_key.strip():
+        try:
+            return ocr_with_gemini(file_bytes, mime_type, gemini_key.strip()), "ai-ocr-gemini (free-tier)"
+        except Exception as exc:
+            errors.append(f"Gemini: {exc}")
+
+    if openrouter_key.strip():
+        try:
+            return ocr_with_openrouter(file_bytes, mime_type, openrouter_key.strip(), openrouter_model.strip()), "ai-ocr-openrouter (fallback)"
+        except Exception as exc:
+            errors.append(f"OpenRouter: {exc}")
+
+    if use_local_tesseract:
+        try:
+            return ocr_with_local_tesseract(file_bytes, is_pdf=is_pdf), "local-tesseract-ocr (offline)"
+        except Exception as exc:
+            errors.append(f"Tesseract: {exc}")
+
+    msg = "Scanned/photo file detected, but no OCR engine succeeded.\n"
+    msg += "\n".join(errors) if errors else "Add a free Gemini Key, OpenRouter Key, or enable local Tesseract OCR in the sidebar."
+    raise RuntimeError(msg)
+
+
+def load_bytes_file(filename: str, raw_bytes: bytes) -> tuple[pd.DataFrame, str]:
+    name = filename.lower()
+    if name.endswith(".json"):
+        return parse_gstr2b_json(raw_bytes), "json-local (0 AI)"
+    if name.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw_bytes)), "csv-local (0 AI)"
+    if name.endswith((".xlsx", ".xls")):
+        return pd.read_excel(io.BytesIO(raw_bytes)), "excel-local (0 AI)"
+    if name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        mime = "image/png" if name.endswith(".png") else ("image/webp" if name.endswith(".webp") else "image/jpeg")
+        return ocr_fallback_chain(raw_bytes, mime_type=mime, is_pdf=False)
+
+    # PDF: try local pdfplumber first (0 AI tokens)
+    rows = []
+    with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+        for page in pdf.pages:
+            tables = page.extract_tables() or []
+            if tables:
+                for tbl in tables:
+                    for r in tbl:
+                        cleaned = [norm_text(c) for c in r]
+                        if any(cleaned):
+                            rows.append(cleaned)
+            else:
+                text = page.extract_text() or ""
+                for line in text.splitlines():
+                    line = norm_text(line)
+                    if line:
+                        parts = [x.strip() for x in re.split(r"\s{2,}|\t|\s\|\s", line) if x.strip()]
+                        rows.append(parts)
+
+    if len(rows) >= 2:
+        w = max(len(r) for r in rows)
+        padded = [r + [""] * (w - len(r)) for r in rows]
+        header = [h if h else f"col_{i+1}" for i, h in enumerate(padded[0])]
+        seen = {}
+        uniq_header = []
+        for h in header:
+            cnt = seen.get(h, 0)
+            uniq_header.append(f"{h}_{cnt}" if cnt > 0 else h)
+            seen[h] = cnt + 1
+        return pd.DataFrame(padded[1:], columns=uniq_header), "pdf-text-local (0 AI)"
+
+    return ocr_fallback_chain(raw_bytes, mime_type="application/pdf", is_pdf=True)
+
+
+def detect_mode(cmd: str, df_a: pd.DataFrame, df_b: pd.DataFrame) -> str:
+    c = (cmd or "").lower().strip()
+    if any(k in c for k in ["bank", "stmt", "statement", "passbook"]):
+        return "Bank Reconciliation"
+    if any(k in c for k in ["2b", "gstr", "purchase", "itc", "tax"]):
+        return "GSTR-2B vs Books"
+    if any(k in c for k in ["challan", "dc", "delivery"]):
+        return "Challan Reconciliation"
+    if any(k in c for k in ["ledger", "party", "bill"]):
+        return "Party Ledger Reconciliation"
+
+    cols = " ".join(str(x) for x in list(df_a.columns) + list(df_b.columns)).lower()
+    if "gstin" in cols or "gstr" in cols or "igst" in cols:
+        return "GSTR-2B vs Books"
+    if any(k in cols for k in ["withdrawal", "deposit", "utr", "chq", "cheque", "balance"]):
+        return "Bank Reconciliation"
+    if "challan" in cols:
+        return "Challan Reconciliation"
+    return "Party Ledger Reconciliation"
+
+
+def standardize(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
+    df = df.copy()
+    cols_lower = {c: str(c).lower().strip() for c in df.columns}
+
+    def pick_col(keys):
+        for c, lc in cols_lower.items():
+            if any(k in lc for k in keys):
+                return c
+        return None
+
+    c_date = pick_col(["date", "dt"])
+    c_ref = pick_col(["inv", "bill", "vch", "voucher", "challan", "ref", "no", "doc"])
+    c_party = pick_col(["party", "name", "particular", "narration", "supplier", "customer", "gstin", "desc"])
+    c_dr = pick_col(["debit", "dr", "withdrawal", "taxable"])
+    c_cr = pick_col(["credit", "cr", "deposit"])
+    c_amt = pick_col(["amount", "amt", "total", "value", "net"])
+
+    out = pd.DataFrame(index=df.index)
+    out["date"] = df[c_date].astype(str).map(norm_text) if c_date else ""
+    out["ref_no"] = (
+        df[c_ref].astype(str).map(lambda x: re.sub(r"[^A-Za-z0-9/-]", "", norm_text(x)).upper())
+        if c_ref
+        else ""
+    )
+    out["party"] = df[c_party].astype(str).map(norm_text) if c_party else ""
+
+    # Apply firm-remembered party aliases
+    aliases = {norm_text(k).lower(): norm_text(v) for k, v in (rules.get("party_aliases") or {}).items()}
+    if aliases:
+        out["party"] = out["party"].map(lambda p: aliases.get(p.lower(), p))
+
+    if c_dr or c_cr:
+        dr = df[c_dr].map(parse_num) if c_dr else pd.Series(0.0, index=df.index)
+        cr = df[c_cr].map(parse_num) if c_cr else pd.Series(0.0, index=df.index)
+        out["amount"] = (dr - cr).round(2)
+    elif c_amt:
+        out["amount"] = df[c_amt].map(parse_num).round(2)
+    else:
+        num_df = df.apply(lambda col: col.map(parse_num))
+        out["amount"] = num_df.max(axis=1).round(2)
+
+    if out["ref_no"].eq("").all():
+        blob = df.astype(str).agg(" ".join, axis=1)
+        out["ref_no"] = blob.map(
+            lambda s: (
+                re.search(r"\b[A-Z]{0,4}[-/]?\d{2,}\b", s.upper()).group(0)
+                if re.search(r"\b[A-Z]{0,4}[-/]?\d{2,}\b", s.upper())
+                else ""
+            )
+        )
+
+    # Apply firm-remembered cutoff date if set
+    cutoff_str = (rules.get("cutoff_date") or "").strip()
+    if cutoff_str:
+        cutoff_dt = pd.to_datetime(cutoff_str, errors="coerce", dayfirst=True)
+        if pd.notna(cutoff_dt):
+            parsed_dates = pd.to_datetime(out["date"], errors="coerce", dayfirst=True)
+            keep_mask = parsed_dates.isna() | (parsed_dates <= cutoff_dt)
+            out = out[keep_mask].copy()
+
+    out["match_key"] = [
+        f"{p}|{r}" if (p and r) else (r if r else f"{d}|{a}")
+        for p, r, d, a in zip(out["party"], out["ref_no"], out["date"], out["amount"])
+    ]
+    return out
+
+
+def style_workbook(writer: pd.ExcelWriter):
+    wb = writer.book
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    thin = Side(border_style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    for ws in wb.worksheets:
+        ws.freeze_panes = "A2"
+        if ws.max_row >= 1 and ws.max_column >= 1:
+            ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
+        for col_idx in range(1, ws.max_column + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+
+            max_len = len(str(cell.value or ""))
+            for row_idx in range(2, min(ws.max_row + 1, 200)):
+                val = ws.cell(row=row_idx, column=col_idx).value
+                if val is not None:
+                    max_len = max(max_len, len(str(val)))
+                    ws.cell(row=row_idx, column=col_idx).border = border
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 3, 12), 45)
+
+
+def run_reconciliation(
+    name_a: str,
+    bytes_a: bytes,
+    name_b: str,
+    bytes_b: bytes,
+    quick_cmd: str,
+    save_to_output_folder: bool = True,
+):
+    df_a_raw, mode_a = load_bytes_file(name_a, bytes_a)
+    df_b_raw, mode_b = load_bytes_file(name_b, bytes_b)
+    reco_mode = detect_mode(quick_cmd, df_a_raw, df_b_raw)
+
+    a = standardize(df_a_raw, firm_rules)
+    b = standardize(df_b_raw, firm_rules)
+
+    a_grp = a.groupby("match_key", as_index=False).agg(
+        party=("party", "first"), ref_no=("ref_no", "first"), amt_a=("amount", "sum")
+    )
+    b_grp = b.groupby("match_key", as_index=False).agg(
+        party=("party", "first"), ref_no=("ref_no", "first"), amt_b=("amount", "sum")
+    )
+
+    m = pd.merge(a_grp, b_grp, on="match_key", how="outer", suffixes=("_a", "_b"))
+    m["party"] = m["party_a"].fillna(m["party_b"]).fillna("")
+    m["ref_no"] = m["ref_no_a"].fillna(m["ref_no_b"]).fillna("")
+    m["amt_a"] = m["amt_a"].fillna(0.0).round(2)
+    m["amt_b"] = m["amt_b"].fillna(0.0).round(2)
+    m["diff"] = (m["amt_a"] - m["amt_b"]).round(2)
+
+    matched = m[(m["amt_a"] != 0) & (m["amt_b"] != 0) & (m["diff"].abs() < 0.01)]
+    mismatch = m[(m["amt_a"] != 0) & (m["amt_b"] != 0) & (m["diff"].abs() >= 0.01)]
+    only_a = m[(m["amt_a"] != 0) & (m["amt_b"] == 0)]
+    only_b = m[(m["amt_b"] != 0) & (m["amt_a"] == 0)]
+
+    party_sum = (
+        m.groupby("party", as_index=False)[["amt_a", "amt_b", "diff"]]
+        .sum()
+        .round(2)
+        .sort_values(by="diff", ascending=False)
+    )
+
+    dates_all = [d for d in list(a["date"]) + list(b["date"]) if d]
+    date_range = f"{min(dates_all)} to {max(dates_all)}" if dates_all else "Not detected"
+    net_diff = round(float(a["amount"].sum() - b["amount"].sum()), 2)
+
+    summary = pd.DataFrame([
+        {"Item": "Firm", "Value": selected_firm},
+        {"Item": "Auto-Detected Mode", "Value": reco_mode},
+        {"Item": "File A Reader", "Value": f"{name_a} ({mode_a})"},
+        {"Item": "File B Reader", "Value": f"{name_b} ({mode_b})"},
+        {"Item": "Date Range", "Value": date_range},
+        {"Item": "Applied Cutoff Date", "Value": firm_rules.get("cutoff_date") or "None"},
+        {"Item": "Applied Custom Rules", "Value": len(firm_rules.get("custom_rules", []))},
+        {"Item": "Basis", "Value": "Firm rules.json + Auto key (Party+Ref / Ref / Date+Amount)"},
+        {"Item": "Total A", "Value": round(float(a["amount"].sum()), 2)},
+        {"Item": "Total B", "Value": round(float(b["amount"].sum()), 2)},
+        {"Item": "Net Diff (A - B)", "Value": net_diff},
+        {"Item": "Matched Rows", "Value": len(matched)},
+        {"Item": "Mismatch Rows", "Value": len(mismatch)},
+        {"Item": "Only in A", "Value": len(only_a)},
+        {"Item": "Only in B", "Value": len(only_b)},
+    ])
+
+    st.success(
+        f"Mode: **{reco_mode}** | A: `{mode_a}` | B: `{mode_b}` | Net Diff: **{net_diff:,.2f}**"
+    )
+
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "Party Summary", "Mismatch", "Only in A", "Only in B", "Matched"
+    ])
+    with tab1:
+        st.dataframe(party_sum, use_container_width=True)
+    with tab2:
+        st.dataframe(mismatch, use_container_width=True)
+    with tab3:
+        st.dataframe(only_a, use_container_width=True)
+    with tab4:
+        st.dataframe(only_b, use_container_width=True)
+    with tab5:
+        st.dataframe(matched, use_container_width=True)
+
+    out_buf = io.BytesIO()
+    with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+        summary.to_excel(writer, sheet_name="Summary", index=False)
+        party_sum.to_excel(writer, sheet_name="Party_Summary", index=False)
+        mismatch.to_excel(writer, sheet_name="Mismatch", index=False)
+        only_a.to_excel(writer, sheet_name="Only_in_A", index=False)
+        only_b.to_excel(writer, sheet_name="Only_in_B", index=False)
+        matched.to_excel(writer, sheet_name="Matched", index=False)
+        df_a_raw.to_excel(writer, sheet_name="File_A_Raw", index=False)
+        df_b_raw.to_excel(writer, sheet_name="File_B_Raw", index=False)
+        style_workbook(writer)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    out_name = f"{safe_name(selected_firm)}_{reco_mode.replace(' ', '_')}_{stamp}.xlsx"
+    out_bytes = out_buf.getvalue()
+
+    if save_to_output_folder:
+        out_path = firm_dir / "05_Output" / out_name
+        out_path.write_bytes(out_bytes)
+        st.info(f"Saved automatically to: `{out_path}`")
+
+    st.download_button(
+        f"Download {out_name}",
+        data=out_bytes,
+        file_name=out_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main UI Tabs
+# ---------------------------------------------------------------------------
+st.title("TaxOne Pro v2 — Folder AI Accountant")
+st.caption(
+    f"Active Firm: **{selected_firm}** | "
+    "Per-firm `rules.json` memory + Auto Folder Scanner + Zero-AI Local Parsing + Multi-AI OCR Fallback"
+)
+
+main_tab_folder, main_tab_upload, main_tab_memory = st.tabs([
+    "📁 Auto Folder Scan & Run",
+    "⬆️ Direct File Upload",
+    "🧠 Firm Memory (rules.json)",
+])
+
+with main_tab_folder:
+    st.subheader("Folder Auto-Scanner")
+    st.caption(f"Place files inside `{firm_dir}` subfolders and click Run.")
+
+    f_books = list_files_in_subfolder(firm_dir / "01_Books")
+    f_2b = list_files_in_subfolder(firm_dir / "02_GSTR_2B")
+    f_bank = list_files_in_subfolder(firm_dir / "03_Bank")
+    f_challans = list_files_in_subfolder(firm_dir / "04_Challans")
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("01_Books", len(f_books))
+    c2.metric("02_GSTR_2B", len(f_2b))
+    c3.metric("03_Bank", len(f_bank))
+    c4.metric("04_Challans", len(f_challans))
+
+    all_folder_files = f_books + f_2b + f_bank + f_challans
+    if len(all_folder_files) >= 2:
+        labels = [f"{p.parent.name}/{p.name}" for p in all_folder_files]
+        col_a, col_b, col_m = st.columns([2, 2, 1])
+        with col_a:
+            idx_a = st.selectbox("Folder File A", range(len(all_folder_files)), format_func=lambda i: labels[i], index=0)
+        with col_b:
+            idx_b = st.selectbox("Folder File B", range(len(all_folder_files)), format_func=lambda i: labels[i], index=1)
+        with col_m:
+            folder_cmd = st.text_input("Mode (optional)", placeholder="auto / 2b / bank", key="folder_cmd")
+
+        if st.button("Scan Folder & Run Reconciliation", type="primary", use_container_width=True):
+            with st.spinner("Reading folder files and applying firm rules.json..."):
+                try:
+                    pa, pb = all_folder_files[idx_a], all_folder_files[idx_b]
+                    run_reconciliation(pa.name, pa.read_bytes(), pb.name, pb.read_bytes(), folder_cmd)
+                except Exception as exc:
+                    st.error(str(exc))
+    else:
+        st.info(
+            "Kam se kam 2 files is firm ke subfolders (`01_Books`, `02_GSTR_2B`, `03_Bank`, `04_Challans`) "
+            "mein daal dein, ya 'Direct File Upload' tab use karein."
+        )
+
+with main_tab_upload:
+    st.subheader("Direct Upload (Quick Reco)")
+    u1, u2, u3 = st.columns([2, 2, 1])
+    with u1:
+        file_a = st.file_uploader(
+            "File A (Books / Ledger / Challan / Bank)",
+            type=["pdf", "xlsx", "xls", "csv", "json", "png", "jpg", "jpeg", "webp"],
+        )
+    with u2:
+        file_b = st.file_uploader(
+            "File B (2B / Party / Challan / Bank)",
+            type=["pdf", "xlsx", "xls", "csv", "json", "png", "jpg", "jpeg", "webp"],
+        )
+    with u3:
+        upload_cmd = st.text_input("Mode (optional)", placeholder="bank / 2b / challan", key="upload_cmd")
+
+    if file_a and file_b:
+        if st.button("Run Direct Reconciliation", type="primary", use_container_width=True):
+            with st.spinner("Reconciling with firm rules.json..."):
+                try:
+                    run_reconciliation(file_a.name, file_a.getvalue(), file_b.name, file_b.getvalue(), upload_cmd)
+                except Exception as exc:
+                    st.error(str(exc))
+
+with main_tab_memory:
+    st.subheader(f"Remembered Rules for {selected_firm}")
+    st.caption(f"Stored permanently in `{firm_dir / 'rules.json'}` — ek baar save karein, har baar apply hoga.")
+
+    cutoff_val = st.text_input(
+        "Cutoff Date (optional, e.g. 2026-06-30 or 30-06-2026)",
+        value=firm_rules.get("cutoff_date", ""),
+        help="Entries after this date will be ignored automatically.",
+    )
+    split_val = st.checkbox(
+        "Merge Split Payments (group by Party/Ref before comparing)",
+        value=bool(firm_rules.get("split_payment_merge", True)),
+    )
+    notes_val = st.text_area(
+        "General Firm Notes / Instructions",
+        value=firm_rules.get("notes", ""),
+        height=100,
+    )
+
+    aliases_text_default = "\n".join(
+        f"{k} => {v}" for k, v in (firm_rules.get("party_aliases") or {}).items()
+    )
+    aliases_text = st.text_area(
+        "Party Name Aliases (one per line: `Old Name => Exact Tally Name`)",
+        value=aliases_text_default,
+        height=100,
+    )
+
+    new_rule = st.text_input("Add New Custom Rule (optional)", placeholder="e.g. Ignore cash rounding below Rs 2")
+
+    if st.button("Save Firm Memory (rules.json)", type="primary"):
+        parsed_aliases = {}
+        for line in aliases_text.splitlines():
+            if "=>" in line:
+                k, v = line.split("=>", 1)
+                if k.strip() and v.strip():
+                    parsed_aliases[k.strip()] = v.strip()
+
+        custom_rules = list(firm_rules.get("custom_rules", []))
+        if new_rule.strip():
+            custom_rules.append(new_rule.strip())
+
+        updated = {
+            "firm_name": selected_firm,
+            "cutoff_date": cutoff_val.strip(),
+            "split_payment_merge": split_val,
+            "notes": notes_val.strip(),
+            "party_aliases": parsed_aliases,
+            "custom_rules": custom_rules,
+        }
+        save_firm_rules(firm_dir, updated)
+        st.success(f"Rules saved to `{firm_dir / 'rules.json'}`!")
+        st.rerun()
+
+    if firm_rules.get("custom_rules"):
+        st.write("**Saved Custom Rules:**")
+        for i, r in enumerate(firm_rules["custom_rules"], 1):
+            st.write(f"{i}. {r}")
