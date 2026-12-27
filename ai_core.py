@@ -187,3 +187,17 @@ def call_ai_chat(messages: list[dict], ai_cfg: dict, temperature: float = 0.1) -
     with urllib.request.urlopen(req, timeout=90) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return data["choices"][0]["message"]["content"] or ""
+    import base64
+
+def call_ai_vision(prompt: str, img_bytes: bytes, mime_type: str, ai_cfg: dict) -> str:
+    b64 = base64.b64encode(img_bytes).decode("utf-8")
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+            ],
+        }
+    ]
+    return call_ai_chat(messages, ai_cfg, temperature=0.0)
