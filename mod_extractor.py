@@ -4,9 +4,59 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+import pdfplumber
 import streamlit as st
 
 from ai_core import read_any_file, style_excel
+
+
+def _extract_pdf_columns(raw_bytes: bytes) -> pd.DataFrame:
+    """PDF के डेटा को अलग-अलग कॉलम में एक्सट्रैक्ट करता है।"""
+    all_rows = []
+    with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+        for page in pdf.pages:
+            tbl = page.extract_table({
+                "vertical_strategy": "text",
+                "horizontal_strategy": "text",
+                "snap_tolerance": 3,
+                "join_tolerance": 3,
+                "intersection_tolerance": 3,
+            })
+            if not tbl:
+                tbl = page.extract_table()
+            if tbl:
+                for r in tbl:
+                    cleaned = [re.sub(r"\s+", " ", (c or "")).strip() for c in r]
+                    if any(cleaned):
+                        all_rows.append(cleaned)
+    if not all_rows:
+        return pd.DataFrame()
+
+    max_w = max(len(r) for r in all_rows)
+    padded = [r + [""] * (max_w - len(r)) for r in all_rows]
+    df = pd.DataFrame(padded)
+    df = df.loc[:, df.apply(lambda col: col.astype(str).str.strip().ne("").any())]
+
+    kws = ["date", "dt", "particular", "debit", "credit", "balance", "invoice", "voucher", "doc", "gst", "amount"]
+    best_r, best_s = 0, 0
+    for i in range(min(12, len(df))):
+        txt = " ".join(df.iloc[i].astype(str).str.lower())
+        sc = sum(1 for k in kws if k in txt)
+        if sc > best_s:
+            best_s, best_r = sc, i
+
+    if best_s >= 3:
+        hdr = [c if c else f"Col_{idx+1}" for idx, c in enumerate(df.iloc[best_r].tolist())]
+        seen, uniq = {}, []
+        for h in hdr:
+            cnt = seen.get(h, 0)
+            uniq.append(f"{h}_{cnt}" if cnt else h)
+            seen[h] = cnt + 1
+        df = df.iloc[best_r + 1:].reset_index(drop=True)
+        df.columns = uniq
+    else:
+        df.columns = [f"Col_{i+1}" for i in range(df.shape[1])]
+    return df
 
 
 def _df_to_pdf_bytes(df: pd.DataFrame, title: str) -> bytes:
@@ -40,9 +90,14 @@ def render_extractor_tab():
         if files and st.button("📄 Convert PDF → Excel", type="primary", use_container_width=True):
             buf = io.BytesIO()
             dfs = []
+            preview_df = None
             with pd.ExcelWriter(buf, engine="openpyxl") as w:
                 for i, uf in enumerate(files, 1):
-                    df = read_any_file(uf.name, uf.getvalue())
+                    df = _extract_pdf_columns(uf.getvalue())
+                    if df.empty:
+                        df = read_any_file(uf.name, uf.getvalue())
+                    if preview_df is None:
+                        preview_df = df
                     if out_style.startswith("Single"):
                         df.insert(0, "Source_File", uf.name)
                         dfs.append(df)
@@ -50,10 +105,14 @@ def render_extractor_tab():
                         sname = re.sub(r'[\\/*?:\[\]]', "_", f"{i}_{Path(uf.name).stem}")[:31]
                         df.to_excel(w, sheet_name=sname, index=False)
                 if dfs:
-                    pd.concat(dfs, ignore_index=True).to_excel(w, sheet_name="Combined_Data", index=False)
+                    combined = pd.concat(dfs, ignore_index=True)
+                    combined.to_excel(w, sheet_name="Combined_Data", index=False)
+                    preview_df = combined
                 style_excel(w)
             out_name = f"Extracted_PDFs_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-            st.success("PDF से Excel तैयार हो गया!")
+            st.success("PDF से कॉलम-वाइज Excel तैयार हो गया!")
+            if preview_df is not None:
+                st.dataframe(preview_df.head(50), use_container_width=True)
             st.download_button(f"📥 Download Excel ({out_name})", buf.getvalue(), out_name, use_container_width=True)
     else:
         f_xl = st.file_uploader("Excel फ़ाइल अपलोड करें", type=["xlsx", "xls", "csv"], key="ex_xl")
