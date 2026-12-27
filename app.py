@@ -66,3 +66,4 @@ with t4:
     render_extractor_tab()
 with t5:
     render_ai_python_tab(ai_cfg)
+from mod_purchase_ocr import render_purchase_ocr_tab
