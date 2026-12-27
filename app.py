@@ -7,6 +7,7 @@ from mod_extractor import render_extractor_tab
 from mod_gstr2b_reco import render_gstr2b_tab
 from mod_ledger_reco import render_ledger_reco_tab
 from mod_sales_billing import render_sales_billing_tab
+from mod_purchase_ocr import render_purchase_ocr_tab
 
 st.set_page_config(page_title="TaxOne Pro — Modular Accounting Suite", page_icon="📊", layout="wide")
 
@@ -48,12 +49,13 @@ ai_cfg = {"provider": provider, "api_key": api_key, "base_url": base_url, "model
 st.title("📊 TaxOne Pro — Accounting Dashboard")
 st.caption(f"Active AI: **{provider}** (`{model_id or 'Select Model'}`) | Modular 5-Tab Workspace")
 
-t1, t2, t3, t4, t5 = st.tabs([
+t1, t2, t3, t4, t5, t6 = st.tabs([
     "📒 Party Ledger Reco",
     "🧾 GSTR-2B vs Books",
     "🛒 Sales Billing",
     "📄 PDF ↔ Excel",
     "🤖 AI Prompt → Python",
+    "📸 Purchase OCR & Stock Map",
 ])
 
 with t1:
@@ -66,4 +68,5 @@ with t4:
     render_extractor_tab()
 with t5:
     render_ai_python_tab(ai_cfg)
-from mod_purchase_ocr import render_purchase_ocr_tab
+with t6:
+    render_purchase_ocr_tab(ai_cfg)
