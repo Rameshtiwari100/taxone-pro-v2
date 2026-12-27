@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import re
@@ -12,7 +13,7 @@ from openpyxl.utils import get_column_letter
 AI_PROVIDERS = {
     "Google Gemini (AI Studio)": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "gemini-helium",
         "env_key": "GEMINI_API_KEY",
     },
     "OpenAI (ChatGPT)": {
@@ -111,7 +112,6 @@ def read_any_file(filename: str, raw_bytes: bytes, sheet_name=None) -> pd.DataFr
             return df.dropna(how="all").reset_index(drop=True)
         return pd.read_excel(xls, sheet_name=target)
 
-    # PDF Reader (handles multi-line SAP/ERP cells cleanly)
     rows = []
     with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
         for page in pdf.pages:
@@ -168,26 +168,51 @@ def fetch_models(base_url: str, api_key: str) -> list[str]:
     with urllib.request.urlopen(req, timeout=20) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     items = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
-    return sorted({(x.get("id", "") if isinstance(x, dict) else str(x)) for x in items if x})
+    bad = ("embed", "imagen", "veo", "tts", "audio", "whisper", "moderation", "aqa", "vision-preview")
+    clean = []
+    for x in items:
+        mid = (x.get("id", "") if isinstance(x, dict) else str(x)).strip().removeprefix("models/")
+        if mid and not any(b in mid.lower() for b in bad):
+            clean.append(mid)
+    return sorted(set(clean))
 
 
 def call_ai_chat(messages: list[dict], ai_cfg: dict, temperature: float = 0.1) -> str:
     base_url = ai_cfg.get("base_url", "").rstrip("/")
     api_key = ai_cfg.get("api_key", "").strip()
-    model_id = ai_cfg.get("model_id", "").strip()
-    if not model_id:
-        raise ValueError("साइडबार में पहले Model चुनें।")
+    primary = ai_cfg.get("model_id", "").strip().removeprefix("models/")
+    if not primary:
+        raise ValueError("Sidebar mein pehle Model chunein.")
     if not api_key and "localhost" not in base_url:
-        raise ValueError("साइडबार में API Key डालें।")
+        raise ValueError("Sidebar mein API Key daalein.")
+
+    try_models = [primary]
+    try:
+        for m in fetch_models(base_url, api_key):
+            if m not in try_models and any(k in m.lower() for k in ("flash", "pro", "helium", "gpt", "llama", "deepseek", "glm")):
+                try_models.append(m)
+    except Exception:
+        pass
+
     headers = {"Content-Type": "application/json", "HTTP-Referer": "https://localhost", "X-Title": "TaxOne Pro"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    payload = json.dumps({"model": model_id, "messages": messages, "temperature": temperature}).encode("utf-8")
-    req = urllib.request.Request(f"{base_url}/chat/completions", data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"] or ""
-    import base64
+
+    last_err = None
+    for mid in try_models[:5]:
+        try:
+            payload = json.dumps({"model": mid, "messages": messages, "temperature": temperature}).encode("utf-8")
+            req = urllib.request.Request(f"{base_url}/chat/completions", data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"] or ""
+        except Exception as exc:
+            last_err = exc
+            if any(code in str(exc) for code in ("404", "503", "429")):
+                continue
+            raise
+    raise RuntimeError(f"Koi bhi available model respond nahi kar raha. Last error: {last_err}")
+
 
 def call_ai_vision(prompt: str, img_bytes: bytes, mime_type: str, ai_cfg: dict) -> str:
     b64 = base64.b64encode(img_bytes).decode("utf-8")
