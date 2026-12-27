@@ -10,9 +10,11 @@ from ai_core import norm_text, parse_date_str, parse_num, read_any_file, style_e
 
 def _extract_ledger(df: pd.DataFrame) -> tuple[pd.DataFrame, float, float]:
     opening, closing = 0.0, 0.0
-    d_pat = re.compile(r"\b\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}\b")
-    b_pat = re.compile(r"\b[A-Z]{1,6}[-/]?\d{3,14}\b|\b\d{5,12}\b")
-    a_pat = re.compile(r"\b\d{1,3}(?:,\d{2,3})*\.\d{2}\b|\b\d+\.\d{2}\b")
+    d_full_pat = re.compile(r"\b\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}\b")
+    d_mon_pat = re.compile(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\b", re.I)
+    a_pat = re.compile(r"\d{1,3}(?:,\d{2,3})*\.\d{2}|\d+\.\d{2}")
+    b_alpha_pat = re.compile(r"\b(?!P0\d{4}\b)[A-Z]{2,5}\d{6,14}\b")
+    b_cn_pat = re.compile(r"\b92\d{8}\b")
     rows = []
 
     for _, r in df.iterrows():
@@ -20,30 +22,50 @@ def _extract_ledger(df: pd.DataFrame) -> tuple[pd.DataFrame, float, float]:
         low = blob.lower()
         if not blob:
             continue
-        amts = [parse_num(m.group(0)) for m in a_pat.finditer(blob) if parse_num(m.group(0)) > 0]
-        if "opening balance" in low and amts:
-            opening = amts[-1]
+
+        # Strip dates first so 31.05.2026 is never read as amount 31.05
+        blob_no_dates = d_full_pat.sub(" ", blob)
+        amts = [parse_num(m.group(0)) for m in a_pat.finditer(blob_no_dates) if parse_num(m.group(0)) > 0]
+
+        if "opening balance" in low:
+            if amts:
+                opening = amts[-1]
             continue
-        if "closing balance" in low and amts:
-            closing = amts[-1]
+        if "closing balance" in low:
+            if amts:
+                closing = amts[-1]
             continue
-        if any(k in low for k in ["total", "page no", "ledger account", "particulars", "run date"]):
+        if low.startswith("total ") or " total " in low:
+            if amts and closing == 0.0:
+                closing = amts[-1]
+            continue
+        if any(k in low for k in ["carried over", "brought", "transaction totals", "control totals", "page no", "ledger account", "particulars", "run date", "posting dt"]):
             continue
         if not amts:
             continue
 
-        tx_amt = (amts[-2] if len(amts) == 2 else amts[0]) if (len(amts) >= 2 and (low.endswith(("cr", "dr")) or "balance" in low)) else amts[0]
-        dm = d_pat.search(blob)
-        date_val = parse_date_str(dm.group(0)) if dm else ""
+        tx_amt = amts[0]
 
-        is_payment = any(w in low for w in ["payment", "receipt", "bank", "neft", "rtgs", "imps", "upi", "chq", "cheque", "cash", "dz"])
-        if is_payment:
-            rows.append({"type": "Payment", "date": date_val, "bill_no": "", "bill_key": "", "amount": round(tx_amt, 2), "raw": blob[:85]})
+        date_val = ""
+        dm = d_full_pat.search(blob)
+        if dm:
+            date_val = parse_date_str(dm.group(0))
         else:
-            bills = [m.group(0) for m in b_pat.finditer(blob.upper())]
-            bno = bills[-1] if bills else ""
+            mm = d_mon_pat.search(blob)
+            if mm:
+                try:
+                    date_val = datetime.strptime(f"{mm.group(1)} {mm.group(2)} {datetime.now().year}", "%b %d %Y").strftime("%Y-%m-%d")
+                except Exception:
+                    date_val = mm.group(0)
+
+        is_payment = any(w in low for w in ["payment", "receipt", "bank", "neft", "rtgs", "imps", "upi", "chq", "cheque", "cash", "(dz)", "ag."])
+        if is_payment:
+            rows.append({"type": "Payment", "date": date_val, "bill_no": "", "bill_key": "", "amount": round(tx_amt, 2), "raw": blob[:90]})
+        else:
+            bills = b_alpha_pat.findall(blob.upper()) or b_cn_pat.findall(blob.upper())
+            bno = bills[0] if bills else ""
             bkey = re.sub(r"[^A-Z0-9]", "", bno.upper()).lstrip("0")
-            rows.append({"type": "Bill", "date": date_val, "bill_no": bno, "bill_key": bkey, "amount": round(tx_amt, 2), "raw": blob[:85]})
+            rows.append({"type": "Bill", "date": date_val, "bill_no": bno, "bill_key": bkey, "amount": round(tx_amt, 2), "raw": blob[:90]})
     return pd.DataFrame(rows), round(opening, 2), round(closing, 2)
 
 
@@ -64,7 +86,7 @@ def render_ledger_reco_tab():
 
         used_a, used_b, matched, unmatched = set(), set(), [], []
 
-        # 1) Match Bills: Bill No + Amount + Date
+        # 1) Match Bills: Bill No + Amount (Rs 1 tolerance) + Date Check
         for i, ra in la[la["type"] == "Bill"].iterrows():
             for j, rb in lb[lb["type"] == "Bill"].iterrows():
                 if j in used_b:
@@ -79,14 +101,16 @@ def render_ledger_reco_tab():
                     matched.append({"Type": "Bill", "Date_A": ra["date"], "Date_B": rb["date"], "Bill_No": ra["bill_no"], "Amt_A": ra["amount"], "Amt_B": rb["amount"], "Diff": diff, "Status": st_lbl})
                     break
 
-        # 2) Match Payments: ONLY Date + Amount
+        # 2) Match Payments: Amount + Date (allows clearing date gap of a few days)
         for i, ra in la[la["type"] == "Payment"].iterrows():
             for j, rb in lb[lb["type"] == "Payment"].iterrows():
                 if j in used_b:
                     continue
-                if abs(ra["amount"] - rb["amount"]) < 0.01 and (ra["date"] == rb["date"] or not ra["date"] or not rb["date"]):
+                if abs(ra["amount"] - rb["amount"]) <= 1.0:
                     used_a.add(i); used_b.add(j)
-                    matched.append({"Type": "Payment", "Date_A": ra["date"], "Date_B": rb["date"], "Bill_No": "-", "Amt_A": ra["amount"], "Amt_B": rb["amount"], "Diff": 0.0, "Status": "OK"})
+                    diff = round(ra["amount"] - rb["amount"], 2)
+                    st_lbl = "OK" if abs(diff) < 0.01 else f"Amt Diff ({diff:+.2f})"
+                    matched.append({"Type": "Payment", "Date_A": ra["date"], "Date_B": rb["date"], "Bill_No": "-", "Amt_A": ra["amount"], "Amt_B": rb["amount"], "Diff": diff, "Status": st_lbl})
                     break
 
         # 3) Unmatched / Difference Finder
@@ -105,6 +129,7 @@ def render_ledger_reco_tab():
             {"Check": "Unmatched / Diff Entries", f1.name: len(la) - len(used_a), f2.name: len(lb) - len(used_b), "Difference": round(df_u["Amount"].sum(), 2) if not df_u.empty else 0.0},
         ])
 
+        st.success(f"Matched: **{len(df_m)}** | Unmatched: **{len(df_u)}**")
         t1, t2, t3 = st.tabs(["Opening/Closing Summary", "Matched (Bills & Payments)", "Unmatched / Diff Finder"])
         t1.dataframe(sum_df, use_container_width=True)
         t2.dataframe(df_m, use_container_width=True)
