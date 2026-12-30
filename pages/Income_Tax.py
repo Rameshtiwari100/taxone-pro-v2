@@ -37,7 +37,7 @@ def load_tax_rules():
     client = get_gsheet_client()
     if client:
         try:
-            ws = client.open(SHEET_NAME).worksheet("Tax_Rules_Master")
+            ws = client.open_by_url("https://docs.google.com/spreadsheets/d/1__m6dwazI1kFu9E8e9imdaUIXVzRxkvU-20JSBaUbvU/edit?usp=sharing").worksheet("Tax_Rules_Master")
             records = ws.get_all_records()
             rules = {}
             for r in records:
