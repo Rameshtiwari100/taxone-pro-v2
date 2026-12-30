@@ -356,3 +356,21 @@ with tab3:
         selected_client = st.selectbox("Select Client", sorted(clients_df["Client_Label"].unique()))
         sub_df = clients_df[clients_df["Client_Label"] == selected_client].drop(columns=["Client_Label"])
         st.dataframe(sub_df, use_container_width=True)
+# ==================== TAB 3: MULTI-YEAR HISTORY ====================
+with tab3:
+    st.subheader("Client Multi-Year History & Comparison")
+    if clients_df.empty:
+        st.info("Abhi `ITR_Clients` sheet mein koi saved client record nahi hai.")
+    else:
+        clients_df.columns = [str(c).strip() for c in clients_df.columns]
+        pan_col = "PAN" if "PAN" in clients_df.columns else clients_df.columns[0]
+        name_col = next((c for c in ["Name", "Client_Name", "Assessee_Name"] if c in clients_df.columns), None)
+
+        if name_col:
+            clients_df["Client_Label"] = clients_df[pan_col].astype(str) + " - " + clients_df[name_col].astype(str)
+        else:
+            clients_df["Client_Label"] = clients_df[pan_col].astype(str)
+
+        selected_client = st.selectbox("Select Client", sorted(clients_df["Client_Label"].unique()))
+        sub_df = clients_df[clients_df["Client_Label"] == selected_client].drop(columns=["Client_Label"])
+        st.dataframe(sub_df, use_container_width=True)
