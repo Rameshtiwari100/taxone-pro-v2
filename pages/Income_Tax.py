@@ -129,7 +129,11 @@ with tab2:
     with col_itr:
         itr_list = ["ITR-1 (Sahaj)", "ITR-2", "ITR-3", "ITR-4 (Sugam)"]
         default_itr = st.session_state.get("recommended_itr", "ITR-4 (Sugam)")
-        itr_sel = st.selectbox("ITR Form (PDF Header)", itr_list, index=itr_list.index(default_itr) if default_itr in itr_list else 0)
+        itr_sel = st.selectbox(
+            "ITR Form (PDF Header)",
+            itr_list,
+            index=itr_list.index(default_itr) if default_itr in itr_list else 0
+        )
 
     # 1. Assessee Master Profile
     with st.expander("Assessee Profile & Bank Details (CompuTax Header)", expanded=True):
@@ -160,7 +164,12 @@ with tab2:
     st.markdown("### Income Details (Chapter IV)")
     ic1, ic2 = st.columns(2)
     with ic1:
-        gross_salary = st.number_input("1. Gross Salary (Rs.)", min_value=0.0, value=float(st.session_state.get("load_salary", 0.0)), step=1000.0)
+        gross_salary = st.number_input(
+            "1. Gross Salary (Rs.)",
+            min_value=0.0,
+            value=float(st.session_state.get("load_salary", 0.0)),
+            step=1000.0
+        )
         is_44ad = st.checkbox("Business Income u/s 44AD (Presumptive Turnover Schedule)", value=True)
         if is_44ad:
             t_col1, t_col2 = st.columns(2)
@@ -168,13 +177,33 @@ with tab2:
             turn_cash = t_col2.number_input("44AD Cash Turnover (8%)", min_value=0.0, value=0.0, step=10000.0)
             min_44ad = round(turn_digital * 0.06 + turn_cash * 0.08)
             st.caption(f"Minimum Deemed Profit u/s 44AD: Rs. {fmt_inr(min_44ad)}")
-            business_profit = st.number_input("3. Business Net Profit Declared (Rs.)", min_value=0.0, value=float(max(min_44ad, st.session_state.get("load_biz", 0.0))), step=1000.0)
+            business_profit = st.number_input(
+                "3. Business Net Profit Declared (Rs.)",
+                min_value=0.0,
+                value=float(max(min_44ad, st.session_state.get("load_biz", 0.0))),
+                step=1000.0
+            )
         else:
             turn_digital, turn_cash = 0.0, 0.0
-            business_profit = st.number_input("3. Business / Profession Net Profit (Rs.)", min_value=0.0, value=float(st.session_state.get("load_biz", 0.0)), step=1000.0)
+            business_profit = st.number_input(
+                "3. Business / Profession Net Profit (Rs.)",
+                min_value=0.0,
+                value=float(st.session_state.get("load_biz", 0.0)),
+                step=1000.0
+            )
 
-        stcg_111a = st.number_input("5a. Short Term Capital Gain - 111A (Rs.)", min_value=0.0, value=float(st.session_state.get("load_stcg", 0.0)), step=1000.0)
-        ltcg_112a = st.number_input("5b. Long Term Capital Gain - 112A (Rs.)", min_value=0.0, value=float(st.session_state.get("load_ltcg", 0.0)), step=1000.0)
+        stcg_111a = st.number_input(
+            "5a. Short Term Capital Gain - 111A (Rs.)",
+            min_value=0.0,
+            value=float(st.session_state.get("load_stcg", 0.0)),
+            step=1000.0
+        )
+        ltcg_112a = st.number_input(
+            "5b. Long Term Capital Gain - 112A (Rs.)",
+            min_value=0.0,
+            value=float(st.session_state.get("load_ltcg", 0.0)),
+            step=1000.0
+        )
 
     with ic2:
         with st.expander("2. House Property (Chapter IV C)", expanded=False):
@@ -238,14 +267,23 @@ with tab2:
         if not name or not pan:
             st.error("Kripya Client Name aur PAN zaroor bharein.")
         else:
-            # Auto-correct ITR form if business profit > 0 and user left ITR-1
             final_itr = itr_sel
             if business_profit > 0 and final_itr == "ITR-1 (Sahaj)":
                 final_itr = "ITR-4 (Sugam)" if is_44ad else "ITR-3"
 
-            bank_int_list = [r for r in bi_df.to_dict("records") if str(r.get("bank", "")).strip() and clean_num(r.get("amount")) > 0]
-            challan_list = [r for r in ch_df.to_dict("records") if clean_num(r.get("amount")) > 0]
-            tis_list = [r for r in tis_df.to_dict("records") if str(r.get("category", "")).strip() and (clean_num(r.get("tis_val")) > 0 or clean_num(r.get("comp_val")) > 0)]
+            bank_int_list = [
+                r for r in bi_df.to_dict("records")
+                if str(r.get("bank", "")).strip() and clean_num(r.get("amount")) > 0
+            ]
+            challan_list = [
+                r for r in ch_df.to_dict("records")
+                if clean_num(r.get("amount")) > 0
+            ]
+            tis_list = [
+                r for r in tis_df.to_dict("records")
+                if str(r.get("category", "")).strip()
+                and (clean_num(r.get("tis_val")) > 0 or clean_num(r.get("comp_val")) > 0)
+            ]
 
             profile = {
                 "name": name, "pan": pan, "father_name": father_name, "dob": dob,
@@ -271,7 +309,6 @@ with tab2:
             res_old = compute_tax_for_regime(data, fy_rules["Old"], "Old")
             res_new = compute_tax_for_regime(data, fy_rules["New"], "New")
 
-            # Comparison Table on Screen
             comp_df = pd.DataFrame({
                 "Particulars": [
                     "Gross Total Income",
@@ -313,7 +350,6 @@ with tab2:
 
             st.success(f"Selected Regime for PDF: **{sel_res['regime']} Regime** | Form: **{final_itr}**")
 
-            # Generate CompuTax PDF
             pdf_bytes = generate_computax_pdf(profile, data, sel_res, oth_res, fy_sel, final_itr)
             st.download_button(
                 label="Download CompuTax-Style Computation (PDF)",
@@ -322,7 +358,6 @@ with tab2:
                 mime="application/pdf"
             )
 
-            # Save to Google Sheet
             save_row = {
                 "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "PAN": pan,
@@ -346,16 +381,6 @@ with tab2:
             else:
                 st.warning(msg)
 
-# ==================== TAB 3: MULTI-YEAR HISTORY ====================
-with tab3:
-    st.subheader("Client Multi-Year History & Comparison")
-    if clients_df.empty:
-        st.info("Abhi `ITR_Clients` sheet mein koi saved client record nahi hai.")
-    else:
-        clients_df["Client_Label"] = clients_df["PAN"].astype(str) + " - " + clients_df["Name"].astype(str)
-        selected_client = st.selectbox("Select Client", sorted(clients_df["Client_Label"].unique()))
-        sub_df = clients_df[clients_df["Client_Label"] == selected_client].drop(columns=["Client_Label"])
-        st.dataframe(sub_df, use_container_width=True)
 # ==================== TAB 3: MULTI-YEAR HISTORY ====================
 with tab3:
     st.subheader("Client Multi-Year History & Comparison")
