@@ -4,3 +4,6 @@ openpyxl
 pdfplumber
 numpy
 fpdf2
+fpdf2
+gspread
+google-auth
