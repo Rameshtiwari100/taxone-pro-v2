@@ -4,6 +4,8 @@ from datetime import datetime, date
 from fpdf import FPDF
 
 # Built-in fallback rules (FY 2025-26 / AY 2026-27)
+DEFAULT_SURCHARGE = [[5000000, 0], [10000000, 10], [20000000, 15], [999999999, 25]]
+
 DEFAULT_RULES = {
     "2025-26": {
         "New": {
@@ -14,6 +16,12 @@ DEFAULT_RULES = {
             "STCG_Rate": 20.0,
             "LTCG_Rate": 12.5,
             "LTCG_Exemption": 125000,
+            "Int_234A_Pct": 1.0,
+            "Int_234B_Pct": 1.0,
+            "Int_234C_Pct": 1.0,
+            "Fee_234F_Low": 1000,
+            "Fee_234F_High": 5000,
+            "Surcharge_Slabs": DEFAULT_SURCHARGE,
             "Slabs": [
                 [400000, 0], [800000, 5], [1200000, 10],
                 [1600000, 15], [2000000, 20], [2400000, 25], [999999999, 30]
@@ -27,6 +35,12 @@ DEFAULT_RULES = {
             "STCG_Rate": 20.0,
             "LTCG_Rate": 12.5,
             "LTCG_Exemption": 125000,
+            "Int_234A_Pct": 1.0,
+            "Int_234B_Pct": 1.0,
+            "Int_234C_Pct": 1.0,
+            "Fee_234F_Low": 1000,
+            "Fee_234F_High": 5000,
+            "Surcharge_Slabs": DEFAULT_SURCHARGE,
             "Slabs": [
                 [250000, 0], [500000, 5], [1000000, 20], [999999999, 30]
             ]
@@ -117,6 +131,13 @@ def parse_sheet_rules(records):
             slabs = json.loads(slabs_raw) if isinstance(slabs_raw, str) else slabs_raw
         except Exception:
             slabs = [[400000, 0], [999999999, 30]]
+
+        surch_raw = row.get("Surcharge_JSON", "")
+        try:
+            surch_slabs = json.loads(surch_raw) if (isinstance(surch_raw, str) and surch_raw.strip()) else DEFAULT_SURCHARGE
+        except Exception:
+            surch_slabs = DEFAULT_SURCHARGE
+
         rules.setdefault(fy, {})[reg] = {
             "Std_Ded": clean_num(row.get("Std_Ded"), 0),
             "Rebate_Limit": clean_num(row.get("Rebate_Limit"), 0),
@@ -125,6 +146,12 @@ def parse_sheet_rules(records):
             "STCG_Rate": clean_num(row.get("STCG_Rate"), 20.0),
             "LTCG_Rate": clean_num(row.get("LTCG_Rate"), 12.5),
             "LTCG_Exemption": clean_num(row.get("LTCG_Exemption"), 125000),
+            "Int_234A_Pct": clean_num(row.get("Int_234A_Pct"), 1.0),
+            "Int_234B_Pct": clean_num(row.get("Int_234B_Pct"), 1.0),
+            "Int_234C_Pct": clean_num(row.get("Int_234C_Pct"), 1.0),
+            "Fee_234F_Low": clean_num(row.get("Fee_234F_Low"), 1000),
+            "Fee_234F_High": clean_num(row.get("Fee_234F_High"), 5000),
+            "Surcharge_Slabs": surch_slabs,
             "Slabs": slabs
         }
     return rules if rules else DEFAULT_RULES
@@ -158,10 +185,18 @@ def calculate_slab_tax_detailed(income, slabs):
     return round(tax), exemption_limit, breakdown
 
 
+def get_surcharge_rate(total_income, surch_slabs):
+    """Returns applicable surcharge rate (%) from Google Sheet Surcharge_JSON."""
+    for upper, rate in (surch_slabs or DEFAULT_SURCHARGE):
+        if total_income <= upper:
+            return clean_num(rate, 0.0)
+    return 0.0
+
+
 def calculate_auto_interest(total_tax_liability, tds_paid, advance_tax, total_income,
                             exemption_limit, fy_str, filing_date_str, due_date_str,
-                            is_44ad=False, challan_list=None):
-    """Auto-calculates Section 234A, 234B, 234C Interest and Section 234F Late Fee."""
+                            rule, is_44ad=False, challan_list=None):
+    """Auto-calculates Section 234A, 234B, 234C Interest and Section 234F Late Fee using Google Sheet rates."""
     try:
         y1 = int(fy_str.split("-")[0])
     except Exception:
@@ -171,24 +206,30 @@ def calculate_auto_interest(total_tax_liability, tds_paid, advance_tax, total_in
     due_dt = parse_date_safe(due_date_str) or date(y1 + 1, 7, 31)
     file_dt = parse_date_safe(filing_date_str) or date.today()
 
+    rate_a = clean_num(rule.get("Int_234A_Pct"), 1.0) / 100.0
+    rate_b = clean_num(rule.get("Int_234B_Pct"), 1.0) / 100.0
+    rate_c = clean_num(rule.get("Int_234C_Pct"), 1.0) / 100.0
+    fee_low = int(round(clean_num(rule.get("Fee_234F_Low"), 1000)))
+    fee_high = int(round(clean_num(rule.get("Fee_234F_High"), 5000)))
+
     assessed_tax = max(0.0, total_tax_liability - tds_paid)
     unpaid_for_234a = max(0.0, total_tax_liability - tds_paid - advance_tax)
 
     # 1. Section 234F (Late Filing Fee)
     fee_234f = 0
     if file_dt > due_dt and total_income > exemption_limit:
-        fee_234f = 1000 if total_income <= 500000 else 5000
+        fee_234f = fee_low if total_income <= 500000 else fee_high
 
-    # 2. Section 234A (Late Filing Interest - 1% per month or part of month)
+    # 2. Section 234A (Late Filing Interest)
     int_234a = 0
     if file_dt > due_dt and unpaid_for_234a > 0:
         months_a = (file_dt.year - due_dt.year) * 12 + (file_dt.month - due_dt.month)
         if file_dt.day > due_dt.day:
             months_a += 1
         months_a = max(1, months_a)
-        int_234a = round(floor_100(unpaid_for_234a) * 0.01 * months_a)
+        int_234a = round(floor_100(unpaid_for_234a) * rate_a * months_a)
 
-    # 3. Section 234B (Default in Advance Tax - if assessed tax >= 10,000 & paid < 90%)
+    # 3. Section 234B (Default in Advance Tax)
     int_234b = 0
     if assessed_tax >= 10000 and advance_tax < (0.90 * assessed_tax):
         shortfall_b = max(0.0, assessed_tax - advance_tax)
@@ -197,12 +238,11 @@ def calculate_auto_interest(total_tax_liability, tds_paid, advance_tax, total_in
         else:
             months_b = 1
         months_b = max(1, months_b)
-        int_234b = round(floor_100(shortfall_b) * 0.01 * months_b)
+        int_234b = round(floor_100(shortfall_b) * rate_b * months_b)
 
     # 4. Section 234C (Deferment of Advance Tax Installments)
     int_234c = 0
     if assessed_tax >= 10000:
-        # Parse advance tax payments by date from challan_list if available
         q1_paid = q2_paid = q3_paid = q4_paid = 0.0
         d_q1 = date(y1, 6, 15)
         d_q2 = date(y1, 9, 15)
@@ -223,18 +263,16 @@ def calculate_auto_interest(total_tax_liability, tds_paid, advance_tax, total_in
                 if ch_dt <= d_q4:
                     q4_paid += amt
         if not has_adv_challans:
-            # If user entered lumpsum Advance Tax without dates, assume paid before Mar 15
             q4_paid = advance_tax
 
         if is_44ad:
-            # u/s 211(1)(b): 44AD/44ADA liable only in 4th installment (100% by 15 Mar)
             sf4 = max(0.0, assessed_tax - q4_paid)
-            int_234c = round(floor_100(sf4) * 0.01)
+            int_234c = round(floor_100(sf4) * rate_c)
         else:
-            c1 = round(floor_100(assessed_tax * 0.15 - q1_paid) * 0.03) if q1_paid < assessed_tax * 0.12 else 0
-            c2 = round(floor_100(assessed_tax * 0.45 - q2_paid) * 0.03) if q2_paid < assessed_tax * 0.36 else 0
-            c3 = round(floor_100(assessed_tax * 0.75 - q3_paid) * 0.03) if q3_paid < assessed_tax * 0.75 else 0
-            c4 = round(floor_100(assessed_tax * 1.00 - q4_paid) * 0.01) if q4_paid < assessed_tax else 0
+            c1 = round(floor_100(assessed_tax * 0.15 - q1_paid) * (rate_c * 3)) if q1_paid < assessed_tax * 0.12 else 0
+            c2 = round(floor_100(assessed_tax * 0.45 - q2_paid) * (rate_c * 3)) if q2_paid < assessed_tax * 0.36 else 0
+            c3 = round(floor_100(assessed_tax * 0.75 - q3_paid) * (rate_c * 3)) if q3_paid < assessed_tax * 0.75 else 0
+            c4 = round(floor_100(assessed_tax * 1.00 - q4_paid) * rate_c) if q4_paid < assessed_tax else 0
             int_234c = c1 + c2 + c3 + c4
 
     return int_234a, int_234b, int_234c, fee_234f
@@ -315,16 +353,9 @@ def compute_tax_for_regime(data, rule, regime_name, dob_str="", fy_str="2025-26"
 
     tax_after_rebate = max(0, normal_tax - rebate) + cg_tax
 
-    # Auto Surcharge (> 50 Lakh)
-    surcharge = 0
-    if total_income_rounded > 5000000:
-        if total_income_rounded <= 10000000:
-            sr_rate = 0.10
-        elif total_income_rounded <= 20000000:
-            sr_rate = 0.15
-        else:
-            sr_rate = 0.25 if regime_name == "New" else 0.25
-        surcharge = round(tax_after_rebate * sr_rate)
+    # Auto Surcharge from Google Sheet Surcharge_JSON
+    sr_pct = get_surcharge_rate(total_income_rounded, rule.get("Surcharge_Slabs", DEFAULT_SURCHARGE))
+    surcharge = round(tax_after_rebate * (sr_pct / 100.0))
 
     cess = round((tax_after_rebate + surcharge) * (rule["Cess_Pct"] / 100.0))
     total_tax_liability = tax_after_rebate + surcharge + cess
@@ -344,6 +375,7 @@ def compute_tax_for_regime(data, rule, regime_name, dob_str="", fy_str="2025-26"
             fy_str=fy_str,
             filing_date_str=data.get("filing_date", ""),
             due_date_str=data.get("due_date", ""),
+            rule=rule,
             is_44ad=data.get("is_44ad", False),
             challan_list=data.get("challan_list", [])
         )
