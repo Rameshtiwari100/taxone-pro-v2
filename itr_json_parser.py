@@ -33,8 +33,48 @@ def _find_first_key(obj, keys):
     return None
 
 
+def _sum_keys(obj, keys):
+    total = 0.0
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in keys:
+                total += _num(v)
+            else:
+                total += _sum_keys(v, keys)
+    elif isinstance(obj, list):
+        for item in obj:
+            total += _sum_keys(item, keys)
+    return total
+
+
+def _detect_itr_form(data, raw_text=""):
+    explicit = str(_find_first_key(data, ["FormName", "ItrForm", "form_name", "recommended_itr"]) or "").upper()
+    blob = f"{explicit} {raw_text[:600].upper()}"
+    for code in ("ITR-7", "ITR-6", "ITR-5", "ITR-4", "ITR-3", "ITR-2", "ITR-1"):
+        if code in blob or code.replace("-", "") in blob:
+            return code
+    if "ITR4" in json.dumps(data)[:500]:
+        return "ITR-4"
+    if "ITR1" in json.dumps(data)[:500]:
+        return "ITR-1"
+    return "ITR-4"
+
+
+def _map_recommended_itr(form_code):
+    mapping = {
+        "ITR-1": "ITR-1 (Sahaj)",
+        "ITR-2": "ITR-2",
+        "ITR-3": "ITR-3",
+        "ITR-4": "ITR-4 (Sugam)",
+        "ITR-5": "ITR-5 (Firm/LLP)",
+        "ITR-6": "ITR-6 (Company)",
+        "ITR-7": "ITR-7 (Trust/Institution)",
+    }
+    return mapping.get(form_code, "ITR-4 (Sugam)")
+
+
 def parse_uploaded_json_for_autofill(raw_text):
-    """Parses either App AI JSON or Income Tax Portal ITR JSON into Tab 2 session keys."""
+    """Parses App AI JSON or Portal ITR JSON (ITR-1 to ITR-7) into Tab 2 keys & archive metadata."""
     cleaned = str(raw_text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -42,6 +82,9 @@ def parse_uploaded_json_for_autofill(raw_text):
     if start == -1 or end <= start:
         raise ValueError("Valid JSON object nahi mila.")
     data = json.loads(cleaned[start : end + 1])
+
+    form_code = _detect_itr_form(data, cleaned)
+    rec_itr = _map_recommended_itr(form_code)
 
     # Case 1: App AI JSON format
     if "profile" in data and isinstance(data["profile"], dict) and "income" in data:
@@ -52,12 +95,21 @@ def parse_uploaded_json_for_autofill(raw_text):
         turn_dig = _num(inc.get("net_business_bank_receipts")) or max(
             0.0, _num(inc.get("bank_total_credits")) - _num(inc.get("non_business_credits"))
         )
+        pan = str(prof.get("pan", "")).upper().strip()
         return {
             "source_type": "AI_JSON",
-            "recommended_itr": data.get("recommended_itr", "ITR-4 (Sugam)"),
+            "form_code": form_code,
+            "recommended_itr": data.get("recommended_itr") or rec_itr,
+            "meta": {
+                "pan": pan,
+                "ack_no": str(data.get("ack_no", "")).strip(),
+                "filing_section": str(data.get("filing_section", "")).strip(),
+                "assessment_year": str(data.get("assessment_year", "")).strip(),
+                "status": str(data.get("status", "Draft / Extracted")).strip(),
+            },
             "session_fields": {
                 "inp_name": str(prof.get("name", "")).strip(),
-                "inp_pan": str(prof.get("pan", "")).upper().strip(),
+                "inp_pan": pan,
                 "inp_dob": str(prof.get("dob", "")).strip(),
                 "inp_mobile": str(prof.get("mobile", "")).strip(),
                 "inp_email": str(prof.get("email", "")).strip(),
@@ -81,7 +133,7 @@ def parse_uploaded_json_for_autofill(raw_text):
             },
         }
 
-    # Case 2: Income Tax Portal ITR JSON format
+    # Case 2: Income Tax Portal ITR JSON (ITR-1 to ITR-7)
     pan = str(_find_first_key(data, ["PANNo", "pan", "AssesseePAN"]) or "").upper().strip()
     first_n = str(_find_first_key(data, ["FirstName"]) or "").strip()
     mid_n = str(_find_first_key(data, ["MiddleName"]) or "").strip()
@@ -96,25 +148,57 @@ def parse_uploaded_json_for_autofill(raw_text):
     acc_no = str(_find_first_key(data, ["BankAccountNo"]) or "").strip()
     bank_str = ", ".join(p for p in (acc_no, ifsc) if p)
 
-    salary = _num(_find_first_key(data, ["GrossSalary", "Salary", "IncomeFromSal"]))
+    salary = _num(_find_first_key(data, ["GrossSalary", "Salary", "IncomeFromSal", "AllSalaries"]))
     turn_dig = _num(_find_first_key(data, ["GrossTurnRecvBank", "TotReceiptBank", "TurnoverBank"]))
     turn_cash = _num(_find_first_key(data, ["GrossTurnRecvCash", "TotReceiptCash", "TurnoverCash"]))
-    biz_profit = _num(_find_first_key(data, ["TotPresumInc44AD", "PresumptiveInc44AD", "TotalIncomeOfIW", "ProfitsGainsBP"]))
-    sav_int = _num(_find_first_key(data, ["SavingsBankInterest", "InterestInc"]))
-    div_val = _num(_find_first_key(data, ["DividendInc"]))
-    ded_80c = _num(_find_first_key(data, ["Section80C"]))
+    biz_profit = _num(
+        _find_first_key(
+            data,
+            [
+                "TotPresumInc44AD",
+                "PresumptiveInc44AD",
+                "TotalIncomeOfIW",
+                "ProfitsGainsBP",
+                "TotIncBP",
+            ],
+        )
+    )
+
+    stcg = _sum_keys(data, ["STCG111A", "ShortTermCapGain111A", "TotalSTCG"])
+    ltcg = _sum_keys(data, ["LTCG112A", "LongTermCapGain112A", "TotalLTCG"])
+    sav_int = _num(_find_first_key(data, ["SavingsBankInterest", "InterestInc", "TotOthSrc"]))
+    fd_int = _num(_find_first_key(data, ["InterestFromDeposits", "FDInterest"]))
+    div_val = _num(_find_first_key(data, ["DividendInc", "TotDividend"]))
+
+    ded_80c = _num(_find_first_key(data, ["Section80C", "TotalChapterVIA"]))
     ded_80d = _num(_find_first_key(data, ["Section80D"]))
-    tds_val = _num(_find_first_key(data, ["TotalTDSOnSalaries", "TotTDSOnOthThanSal", "TotalTaxDeducted"]))
+
+    tds_val = _sum_keys(data, ["TotalTDSOnSalaries", "TotTDSOnOthThanSal", "TotalTaxDeducted"])
     adv_tax = _num(_find_first_key(data, ["AdvanceTax"]))
     sat_tax = _num(_find_first_key(data, ["SelfAssessmentTax"]))
 
-    form_name = str(_find_first_key(data, ["FormName"]) or "ITR-4").upper()
-    rec_itr = "ITR-4 (Sugam)" if "4" in form_name else ("ITR-3" if "3" in form_name else ("ITR-2" if "2" in form_name else "ITR-1 (Sahaj)"))
+    ack_no = str(_find_first_key(data, ["AckNo", "AcknowledgementNumber", "ReceiptNo"]) or "").strip()
+    filing_sec = str(_find_first_key(data, ["ReturnFileSec", "FilingSection"]) or "").strip()
+    ay = str(_find_first_key(data, ["AssessmentYear", "AY"]) or "").strip()
 
     has_biz = (turn_dig + turn_cash + biz_profit) > 0
+    biz_mode = (
+        "44AD - Presumptive Business (6% / 8%)"
+        if form_code == "ITR-4" and has_biz
+        else ("Normal Business / P&L" if form_code in ("ITR-3", "ITR-5", "ITR-6") and has_biz else "No Business Income")
+    )
+
     return {
         "source_type": "PORTAL_JSON",
+        "form_code": form_code,
         "recommended_itr": rec_itr,
+        "meta": {
+            "pan": pan,
+            "ack_no": ack_no,
+            "filing_section": filing_sec,
+            "assessment_year": ay,
+            "status": "Portal JSON Imported",
+        },
         "session_fields": {
             "inp_name": full_name,
             "inp_pan": pan,
@@ -127,11 +211,11 @@ def parse_uploaded_json_for_autofill(raw_text):
             "inp_turn_dig": turn_dig,
             "inp_turn_cash": turn_cash,
             "inp_biz_profit": biz_profit,
-            "inp_biz_mode": "44AD - Presumptive Business (6% / 8%)" if has_biz else "No Business Income",
-            "inp_stcg": 0.0,
-            "inp_ltcg": 0.0,
+            "inp_biz_mode": biz_mode,
+            "inp_stcg": stcg,
+            "inp_ltcg": ltcg,
             "inp_sav_int": sav_int,
-            "inp_fd_int": 0.0,
+            "inp_fd_int": fd_int,
             "inp_div": div_val,
             "inp_80c": ded_80c,
             "inp_80d": ded_80d,
