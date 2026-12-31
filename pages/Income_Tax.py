@@ -1,804 +1,1231 @@
-import streamlit as st
+import io
+import json
+import re
+from datetime import datetime
+
 import pandas as pd
-import gspread
-from google.oauth2.service_account import Credentials
-from datetime import datetime, date
-from tax_engine import (
-    DEFAULT_RULES,
-    parse_sheet_rules,
-    compute_tax_for_regime,
-    generate_computax_pdf,
-    fmt_inr,
-    clean_num,
-)
-from itr_mapper import generate_itr_json, get_portal_mirror_steps
-from ai_extractor import (
-    EXTRACTION_PROMPT,
-    PROVIDER_CONFIG,
-    extract_tax_data_with_ai,
-    parse_manual_ai_json,
-)
-from broker_parser import parse_broker_pnl_file
+import streamlit as st
 
-st.set_page_config(page_title="Income Tax Computation (CompuTax Style)", layout="wide")
-
-SHEET_URL = "https://docs.google.com/spreadsheets/d/1__m6dwazI1kFu9E8e9imdaUIXVzRxkvU-20JSBaUbvU/edit?usp=sharing"
-
-
-@st.cache_resource
-def get_gsheet_client():
-    if "gcp_service_account" not in st.secrets:
-        return None
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    creds = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]), scopes=scopes
+# --- Safe Module Imports ---
+try:
+    from ai_extractor import (
+        EXTRACTION_PROMPT,
+        PROVIDER_CONFIG,
+        extract_tax_data_with_ai,
+        parse_manual_ai_json,
     )
-    return gspread.authorize(creds)
+except Exception as _ai_err:
+    EXTRACTION_PROMPT = "Extract Indian Income Tax details into JSON."
+    PROVIDER_CONFIG = {
+        "Google Gemini (AI Studio)": {
+            "models": ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
+            "url": "",
+        }
+    }
+
+    def extract_tax_data_with_ai(*args, **kwargs):
+        return None, f"ai_extractor.py load error: {_ai_err}"
+
+    def parse_manual_ai_json(text):
+        return json.loads(text)
 
 
-@st.cache_data(ttl=300)
-def load_rules_and_clients():
-    client = get_gsheet_client()
-    if not client:
-        return DEFAULT_RULES, pd.DataFrame(), False, None
+try:
+    from itr_json_parser import (
+        apply_json_autofill_to_session,
+        build_sheet_archive_row,
+        parse_uploaded_json_for_autofill,
+    )
+except Exception as _jp_err:
+    parse_uploaded_json_for_autofill = None
+    build_sheet_archive_row = None
+    apply_json_autofill_to_session = None
+    _JSON_PARSER_ERR = str(_jp_err)
+else:
+    _JSON_PARSER_ERR = ""
+
+
+try:
+    import broker_parser
+except Exception:
+    broker_parser = None
+
+
+st.set_page_config(page_title="TaxOne Pro - Income Tax & Computation", layout="wide")
+
+# ==============================================================================
+# 1. SESSION STATE DEFAULTS & SAFE PENDING AUTOFILL (BEFORE WIDGET RENDER)
+# ==============================================================================
+DEFAULT_INPUTS = {
+    "inp_name": "",
+    "inp_pan": "",
+    "inp_dob": "",
+    "inp_mobile": "",
+    "inp_email": "",
+    "inp_address": "",
+    "inp_bank": "",
+    "inp_ay": "2026-27",
+    "inp_itr_form": "ITR-4 (Sugam)",
+    "inp_filing_sec": "139(1)",
+    "inp_ack_no": "",
+    "inp_filing_date": "",
+    "inp_status": "Draft",
+    "inp_salary": 0.0,
+    "inp_biz_mode": "44AD - Presumptive Business (6% / 8%)",
+    "inp_turn_dig": 0.0,
+    "inp_turn_cash": 0.0,
+    "inp_biz_profit": 0.0,
+    "inp_stcg": 0.0,
+    "inp_ltcg": 0.0,
+    "inp_sav_int": 0.0,
+    "inp_fd_int": 0.0,
+    "inp_div": 0.0,
+    "inp_80c": 0.0,
+    "inp_80d": 0.0,
+    "inp_tds": 0.0,
+    "inp_adv": 0.0,
+    "inp_sat": 0.0,
+    "inp_int_234": 0.0,
+    # Balance Sheet (Tab 3)
+    "bs_capital": 0.0,
+    "bs_secured_loans": 0.0,
+    "bs_unsecured_loans": 0.0,
+    "bs_advances": 0.0,
+    "bs_sundry_creditors": 0.0,
+    "bs_other_liabilities": 0.0,
+    "bs_fixed_assets": 0.0,
+    "bs_investments": 0.0,
+    "bs_inventories": 0.0,
+    "bs_sundry_debtors": 0.0,
+    "bs_bank_balance": 0.0,
+    "bs_cash_in_hand": 0.0,
+    "bs_loans_and_advances": 0.0,
+    "bs_other_assets": 0.0,
+}
+
+for _k, _v in DEFAULT_INPUTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
+if "ai_extracted" not in st.session_state:
+    st.session_state["ai_extracted"] = {}
+if "autofill_applied" not in st.session_state:
+    st.session_state["autofill_applied"] = False
+if "local_history" not in st.session_state:
+    st.session_state["local_history"] = []
+if "last_computation" not in st.session_state:
+    st.session_state["last_computation"] = None
+if "last_pdf_bytes" not in st.session_state:
+    st.session_state["last_pdf_bytes"] = None
+if "last_pdf_ext" not in st.session_state:
+    st.session_state["last_pdf_ext"] = "pdf"
+
+
+# Apply any queued autofill BEFORE widgets are created so Streamlit updates cleanly
+if st.session_state.get("_pending_autofill"):
+    _queued = st.session_state.pop("_pending_autofill")
+    for _k, _v in _queued.items():
+        if _k in DEFAULT_INPUTS:
+            if isinstance(DEFAULT_INPUTS[_k], float):
+                try:
+                    st.session_state[_k] = float(_v or 0.0)
+                except Exception:
+                    st.session_state[_k] = 0.0
+            else:
+                st.session_state[_k] = str(_v or "").strip()
+    st.session_state["autofill_applied"] = True
+
+
+def queue_autofill_to_session(fields_dict, meta_dict=None, bs_dict=None, recommended_itr=None):
+    """Queues fields to be applied safely on next rerun (prevents Streamlit widget-key lock)."""
+    payload = {}
+    for k, v in (fields_dict or {}).items():
+        if k in DEFAULT_INPUTS and v is not None:
+            payload[k] = v
+
+    if recommended_itr:
+        payload["inp_itr_form"] = recommended_itr
+
+    if isinstance(meta_dict, dict):
+        if meta_dict.get("assessment_year"):
+            payload["inp_ay"] = meta_dict["assessment_year"]
+        if meta_dict.get("filing_section"):
+            payload["inp_filing_sec"] = meta_dict["filing_section"]
+        if meta_dict.get("ack_no"):
+            payload["inp_ack_no"] = meta_dict["ack_no"]
+        if meta_dict.get("filing_date"):
+            payload["inp_filing_date"] = meta_dict["filing_date"]
+        if meta_dict.get("status"):
+            payload["inp_status"] = meta_dict["status"]
+
+    if isinstance(bs_dict, dict):
+        bs_map = {
+            "capital": "bs_capital",
+            "secured_loans": "bs_secured_loans",
+            "unsecured_loans": "bs_unsecured_loans",
+            "advances": "bs_advances",
+            "sundry_creditors": "bs_sundry_creditors",
+            "other_liabilities": "bs_other_liabilities",
+            "fixed_assets": "bs_fixed_assets",
+            "investments": "bs_investments",
+            "inventories": "bs_inventories",
+            "sundry_debtors": "bs_sundry_debtors",
+            "bank_balance": "bs_bank_balance",
+            "cash_in_hand": "bs_cash_in_hand",
+            "loans_and_advances": "bs_loans_and_advances",
+            "other_assets": "bs_other_assets",
+        }
+        for src_k, dst_k in bs_map.items():
+            if src_k in bs_dict:
+                payload[dst_k] = float(bs_dict.get(src_k) or 0.0)
+
+    # Ensure Select Party resets to New Client so old client doesn't overwrite
+    st.session_state["selected_party_choice"] = "-- New Client --"
+    st.session_state["_pending_autofill"] = payload
+
+
+# ==============================================================================
+# 2. GOOGLE SHEET (ITR_Clients) HELPERS
+# ==============================================================================
+SHEET_COLUMNS = [
+    "PAN",
+    "Name",
+    "AY",
+    "ITR_Form",
+    "Filing_Sec",
+    "Ack_No",
+    "Filing_Date",
+    "Gross_Salary",
+    "Business_Turnover",
+    "Business_Profit",
+    "Capital_Gains",
+    "Other_Sources",
+    "Deductions",
+    "Total_Income",
+    "Best_Regime",
+    "Tax_Payable",
+    "Interest_234ABC",
+    "Surcharge",
+    "TDS_Paid",
+    "Advance_Self_Tax",
+    "Status",
+    "Updated_At",
+]
+
+
+def _get_gsheet_worksheet(sheet_name="ITR_Clients"):
+    """Connects to Google Sheet using Streamlit secrets (gspread)."""
     try:
-        sh = client.open_by_url(SHEET_URL)
-        ws_rules = sh.worksheet("Tax_Rules_Master")
-        rules = parse_sheet_rules(ws_rules.get_all_records())
-        ws_clients = sh.worksheet("ITR_Clients")
-        clients_df = pd.DataFrame(ws_clients.get_all_records())
-        if not clients_df.empty:
-            clients_df.columns = [str(c).strip() for c in clients_df.columns]
-        return rules, clients_df, True, None
+        import gspread
+        from google.oauth2.service_account import Credentials
+    except Exception:
+        return None, "gspread / google-auth install nahi hai (local mode active)."
+
+    creds_info = None
+    for key in ("gcp_service_account", "google_service_account", "service_account"):
+        if key in st.secrets:
+            creds_info = dict(st.secrets[key])
+            break
+    if not creds_info:
+        return None, "st.secrets mein Google Service Account nahi mila (local mode active)."
+
+    sheet_ref = (
+        st.session_state.get("custom_sheet_url")
+        or st.secrets.get("ITR_SHEET_URL")
+        or st.secrets.get("SHEET_URL")
+        or st.secrets.get("SPREADSHEET_ID")
+        or ""
+    )
+    if not sheet_ref:
+        return None, "Spreadsheet URL/ID set nahi hai (Sidebar mein daalein ya secrets mein)."
+
+    try:
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
+        creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_url(sheet_ref) if str(sheet_ref).startswith("http") else gc.open_by_key(sheet_ref)
+        try:
+            ws = sh.worksheet(sheet_name)
+        except Exception:
+            ws = sh.add_worksheet(title=sheet_name, rows=1000, cols=len(SHEET_COLUMNS) + 5)
+            ws.append_row(SHEET_COLUMNS)
+        return ws, None
     except Exception as e:
-        return DEFAULT_RULES, pd.DataFrame(), False, str(e)
+        return None, f"Google Sheet connection error: {e}"
+
+
+def ensure_sheet_columns():
+    ws, err = _get_gsheet_worksheet()
+    if err or ws is None:
+        return False, err
+    try:
+        headers = ws.row_values(1)
+        if not headers:
+            ws.append_row(SHEET_COLUMNS)
+            return True, "All ITR_Clients headers added."
+        missing = [c for c in SHEET_COLUMNS if c not in headers]
+        if missing:
+            new_headers = headers + missing
+            ws.update("A1", [new_headers])
+            return True, f"Added missing columns: {', '.join(missing)}"
+        return True, "All columns (including Interest & Surcharge) already exist."
+    except Exception as e:
+        return False, f"Column update failed: {e}"
+
+
+def load_clients_df():
+    ws, err = _get_gsheet_worksheet()
+    if ws is not None and not err:
+        try:
+            records = ws.get_all_records()
+            if records:
+                return pd.DataFrame(records), None
+            return pd.DataFrame(columns=SHEET_COLUMNS), None
+        except Exception as e:
+            err = str(e)
+    if st.session_state["local_history"]:
+        return pd.DataFrame(st.session_state["local_history"]), err
+    return pd.DataFrame(columns=SHEET_COLUMNS), err
 
 
 def save_client_to_sheet(row_dict):
-    client = get_gsheet_client()
-    if not client:
-        return False, "Google Sheet connected nahi hai."
+    """Upserts record by (PAN, AY) in ITR_Clients Google Sheet and session backup."""
+    pan = str(row_dict.get("PAN", "")).upper().strip()
+    if not re.match(r"^[A-Z]{5}[0-9]{4}[A-Z]$", pan):
+        return False, "Valid PAN (10 characters) zaroori hai save karne ke liye."
+
+    row_dict["PAN"] = pan
+    row_dict["Updated_At"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Always keep local session copy
+    updated_local = False
+    for idx, item in enumerate(st.session_state["local_history"]):
+        if item.get("PAN") == pan and str(item.get("AY")) == str(row_dict.get("AY")):
+            st.session_state["local_history"][idx] = row_dict
+            updated_local = True
+            break
+    if not updated_local:
+        st.session_state["local_history"].append(row_dict)
+
+    ws, err = _get_gsheet_worksheet()
+    if err or ws is None:
+        return True, f"Local session mein save ho gaya. (Google Sheet note: {err})"
+
     try:
-        ws = client.open_by_url(SHEET_URL).worksheet("ITR_Clients")
         headers = ws.row_values(1)
         if not headers:
-            headers = list(row_dict.keys())
+            headers = list(SHEET_COLUMNS)
             ws.append_row(headers)
+        else:
+            missing = [c for c in SHEET_COLUMNS if c not in headers]
+            if missing:
+                headers = headers + missing
+                ws.update("A1", [headers])
+
         row_values = [row_dict.get(h, "") for h in headers]
+        all_rows = ws.get_all_values()
+        pan_idx = headers.index("PAN")
+        ay_idx = headers.index("AY")
+
+        target_row_num = None
+        for r_i, r_vals in enumerate(all_rows[1:], start=2):
+            r_pan = r_vals[pan_idx].strip().upper() if len(r_vals) > pan_idx else ""
+            r_ay = r_vals[ay_idx].strip() if len(r_vals) > ay_idx else ""
+            if r_pan == pan and r_ay == str(row_dict.get("AY", "")).strip():
+                target_row_num = r_i
+                break
+
+        if target_row_num:
+            ws.update(f"A{target_row_num}", [row_values])
+            return True, f"Google Sheet (ITR_Clients) row {target_row_num} updated for {pan} (AY {row_dict.get('AY')})."
         ws.append_row(row_values)
-        return True, "Client record Google Sheet (ITR_Clients) mein save ho gaya!"
+        return True, f"Google Sheet (ITR_Clients) mein naya record save ho gaya: {pan} (AY {row_dict.get('AY')})."
     except Exception as e:
-        return False, f"Save error: {e}"
+        return False, f"Google Sheet save error: {e}"
 
 
-def get_prev_year_record(df, pan_str, current_fy):
-    if df.empty or not pan_str:
-        return None
-    pan_col = "PAN" if "PAN" in df.columns else None
-    if not pan_col:
-        return None
-    sub = df[df[pan_col].astype(str).str.upper().str.strip() == pan_str.upper().strip()]
-    if sub.empty:
-        return None
-    if "FY" in sub.columns:
-        prev_sub = sub[sub["FY"].astype(str).str.strip() != str(current_fy).strip()]
-        if not prev_sub.empty:
-            return prev_sub.iloc[-1].to_dict()
-    return sub.iloc[-1].to_dict()
+# ==============================================================================
+# 3. INDIAN INCOME TAX COMPUTATION ENGINE (OLD vs NEW REGIME)
+# ==============================================================================
+def _calc_slab_tax(income, slabs):
+    tax = 0.0
+    prev_limit = 0.0
+    for limit, rate in slabs:
+        if income <= prev_limit:
+            break
+        taxable_in_slab = min(income, limit) - prev_limit
+        tax += taxable_in_slab * rate
+        prev_limit = limit
+    return tax
 
 
-def pct_change_str(curr, prev):
-    c = clean_num(curr)
-    p = clean_num(prev)
-    if p == 0:
-        return "New" if c > 0 else "-"
-    diff_pct = ((c - p) / abs(p)) * 100.0
-    sign = "+" if diff_pct > 0 else ""
-    return f"{sign}{diff_pct:.1f}%"
-
-
-def apply_autofill_to_session(af_dict):
-    """Pushes AI / Broker / Cash-Bank calculated values directly into CompuTax Entry widgets."""
-    for k, v in af_dict.items():
-        st.session_state[k] = v
-
-
-# --- SIDEBAR ---
-rules_dict, clients_df, is_live, err_msg = load_rules_and_clients()
-if err_msg:
-    st.sidebar.warning(f"Sheet read error: {err_msg}")
-
-if is_live:
-    st.sidebar.success("Tax Rules: Google Sheet (Live)")
-else:
-    st.sidebar.info("Tax Rules: Built-in Default")
-
-if st.sidebar.button("Refresh Sheet Data"):
-    st.cache_data.clear()
-    st.rerun()
-
-if st.sidebar.button("Auto-Add Interest & Surcharge Columns"):
-    client = get_gsheet_client()
-    if not client:
-        st.sidebar.error("Google Sheet connected nahi hai.")
+def _calc_surcharge(total_income, base_tax, regime):
+    if total_income <= 5000000:
+        return 0.0
+    if total_income <= 10000000:
+        rate = 0.10
+    elif total_income <= 20000000:
+        rate = 0.15
+    elif total_income <= 50000000:
+        rate = 0.25
     else:
-        try:
-            ws = client.open_by_url(SHEET_URL).worksheet("Tax_Rules_Master")
-            all_vals = ws.get_all_values()
-            if all_vals:
-                headers = [h.strip() for h in all_vals[0]]
-                new_cols = {
-                    "Int_234A_Pct": "1.0",
-                    "Int_234B_Pct": "1.0",
-                    "Int_234C_Pct": "1.0",
-                    "Fee_234F_Low": "1000",
-                    "Fee_234F_High": "5000",
-                    "Surcharge_JSON": "[[5000000, 0], [10000000, 10], [20000000, 15], [999999999, 25]]",
-                }
-                added = []
-                for col_name, def_val in new_cols.items():
-                    if col_name not in headers:
-                        col_idx = len(headers) + 1
-                        ws.update_cell(1, col_idx, col_name)
-                        for r_idx in range(2, len(all_vals) + 1):
-                            if any(cell.strip() for cell in all_vals[r_idx - 1]):
-                                ws.update_cell(r_idx, col_idx, def_val)
-                        headers.append(col_name)
-                        added.append(col_name)
-                if added:
-                    st.cache_data.clear()
-                    st.sidebar.success(f"Added: {', '.join(added)}")
-                    st.rerun()
-                else:
-                    st.sidebar.info("Saare 6 columns pehle se sheet mein maujood hain!")
-        except Exception as e:
-            st.sidebar.error(f"Update error: {e}")
+        rate = 0.25 if regime == "New Regime" else 0.37
+    return round(base_tax * rate, 2)
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### Multi-AI Settings")
-ai_provider = st.sidebar.selectbox("AI Provider", list(PROVIDER_CONFIG.keys()))
-ai_model = st.sidebar.selectbox("AI Model", PROVIDER_CONFIG[ai_provider]["models"])
-default_key = ""
-if ai_provider == "Google Gemini (AI Studio)" and "GEMINI_API_KEY" in st.secrets:
-    default_key = st.secrets["GEMINI_API_KEY"]
-elif ai_provider == "OpenAI (ChatGPT)" and "OPENAI_API_KEY" in st.secrets:
-    default_key = st.secrets["OPENAI_API_KEY"]
-ai_api_key = st.sidebar.text_input("API Key", value=default_key, type="password")
 
-st.title("Income Tax Computation, AI Auto-Fill & ITD JSON Suite")
+def compute_tax_comparison(
+    ay,
+    gross_salary,
+    biz_profit,
+    stcg_111a,
+    ltcg_112a,
+    savings_int,
+    fd_int,
+    dividend,
+    ded_80c,
+    ded_80d,
+    tds_paid,
+    adv_tax,
+    sat_tax,
+    int_234=0.0,
+):
+    other_src = savings_int + fd_int + dividend
+    stcg_tax = max(0.0, stcg_111a) * 0.20
+    ltcg_tax = max(0.0, ltcg_112a - 125000.0) * 0.125
+    special_tax = stcg_tax + ltcg_tax
 
-tab_ai, tab_comp, tab_bs, tab_hist, tab_json, tab_rec = st.tabs([
-    "1. AI Auto-Fill, Broker P&L & Cash/Bank",
-    "2. CompuTax Entry & Live Comparison",
-    "3. Balance Sheet & P&L",
-    "4. Multi-Year History",
-    "5. ITD Portal View & JSON",
-    "6. ITR Recommender"
-])
+    # --- NEW REGIME ---
+    std_ded_new = min(75000.0, gross_salary) if gross_salary > 0 else 0.0
+    net_sal_new = max(0.0, gross_salary - std_ded_new)
+    normal_inc_new = net_sal_new + biz_profit + other_src
+    total_inc_new = round((normal_inc_new + stcg_111a + ltcg_112a) / 10.0) * 10.0
 
-# ==================== TAB 1: AI AUTO-FILL, BROKER P&L & CASH/BANK 44AD ====================
-with tab_ai:
-    st.subheader("Step 1: AI Auto-Fill (AIS / TIS / 26AS / Bank) & Universal Broker P&L")
-    c_left, c_right = st.columns(2, gap="medium")
+    if str(ay).startswith("2025"):
+        new_slabs = [
+            (300000, 0.0),
+            (700000, 0.05),
+            (1000000, 0.10),
+            (1200000, 0.15),
+            (1500000, 0.20),
+            (float("inf"), 0.30),
+        ]
+        rebate_limit_new, rebate_cap_new = 700000.0, 25000.0
+    else:
+        # AY 2026-27 (FY 2025-26) Finance Act 2025 slabs
+        new_slabs = [
+            (400000, 0.0),
+            (800000, 0.05),
+            (1200000, 0.10),
+            (1600000, 0.15),
+            (2000000, 0.20),
+            (2400000, 0.25),
+            (float("inf"), 0.30),
+        ]
+        rebate_limit_new, rebate_cap_new = 1200000.0, 60000.0
 
-    with c_left:
-        st.markdown("#### A. AIS / TIS / 26AS / Bank Statement (Multi-AI)")
+    slab_tax_new = _calc_slab_tax(normal_inc_new, new_slabs)
+    rebate_new = min(slab_tax_new, rebate_cap_new) if normal_inc_new <= rebate_limit_new else 0.0
+    tax_after_rebate_new = max(0.0, slab_tax_new - rebate_new) + special_tax
+    surcharge_new = _calc_surcharge(total_inc_new, tax_after_rebate_new, "New Regime")
+    cess_new = round((tax_after_rebate_new + surcharge_new) * 0.04, 2)
+    gross_tax_new = round(tax_after_rebate_new + surcharge_new + cess_new + int_234, 2)
+
+    # --- OLD REGIME ---
+    std_ded_old = min(50000.0, gross_salary) if gross_salary > 0 else 0.0
+    net_sal_old = max(0.0, gross_salary - std_ded_old)
+    ded_80tta = min(10000.0, max(0.0, savings_int))
+    total_ded_old = min(150000.0, max(0.0, ded_80c)) + max(0.0, ded_80d) + ded_80tta
+    normal_inc_old = max(0.0, net_sal_old + biz_profit + other_src - total_ded_old)
+    total_inc_old = round((normal_inc_old + stcg_111a + ltcg_112a) / 10.0) * 10.0
+
+    old_slabs = [
+        (250000, 0.0),
+        (500000, 0.05),
+        (1000000, 0.20),
+        (float("inf"), 0.30),
+    ]
+    slab_tax_old = _calc_slab_tax(normal_inc_old, old_slabs)
+    rebate_old = min(slab_tax_old, 12500.0) if total_inc_old <= 500000.0 else 0.0
+    tax_after_rebate_old = max(0.0, slab_tax_old - rebate_old) + special_tax
+    surcharge_old = _calc_surcharge(total_inc_old, tax_after_rebate_old, "Old Regime")
+    cess_old = round((tax_after_rebate_old + surcharge_old) * 0.04, 2)
+    gross_tax_old = round(tax_after_rebate_old + surcharge_old + cess_old + int_234, 2)
+
+    taxes_paid = tds_paid + adv_tax + sat_tax
+    net_payable_new = round(gross_tax_new - taxes_paid, 2)
+    net_payable_old = round(gross_tax_old - taxes_paid, 2)
+
+    best_regime = "New Regime" if gross_tax_new <= gross_tax_old else "Old Regime"
+    best_total_inc = total_inc_new if best_regime == "New Regime" else total_inc_old
+    best_gross_tax = gross_tax_new if best_regime == "New Regime" else gross_tax_old
+    best_net_payable = net_payable_new if best_regime == "New Regime" else net_payable_old
+    best_surcharge = surcharge_new if best_regime == "New Regime" else surcharge_old
+    best_ded = 0.0 if best_regime == "New Regime" else total_ded_old
+
+    return {
+        "new": {
+            "total_income": total_inc_new,
+            "deductions": std_ded_new,
+            "slab_tax": round(slab_tax_new, 2),
+            "special_tax": round(special_tax, 2),
+            "rebate_87a": round(rebate_new, 2),
+            "surcharge": surcharge_new,
+            "cess": cess_new,
+            "gross_tax": gross_tax_new,
+            "net_payable": net_payable_new,
+        },
+        "old": {
+            "total_income": total_inc_old,
+            "deductions": round(total_ded_old + std_ded_old, 2),
+            "slab_tax": round(slab_tax_old, 2),
+            "special_tax": round(special_tax, 2),
+            "rebate_87a": round(rebate_old, 2),
+            "surcharge": surcharge_old,
+            "cess": cess_old,
+            "gross_tax": gross_tax_old,
+            "net_payable": net_payable_old,
+        },
+        "taxes_paid": round(taxes_paid, 2),
+        "best_regime": best_regime,
+        "best_total_income": best_total_inc,
+        "best_gross_tax": best_gross_tax,
+        "best_net_payable": best_net_payable,
+        "best_surcharge": best_surcharge,
+        "best_deductions": round(best_ded, 2),
+    }
+
+
+def generate_computation_document(profile, comp, bs_totals):
+    """Generates Computation PDF (via reportlab/fpdf) or clean printable HTML fallback."""
+    lines = [
+        f"STATEMENT OF COMPUTATION OF TOTAL INCOME (AY {profile['ay']})",
+        "-" * 72,
+        f"Name: {profile['name']}    |    PAN: {profile['pan']}",
+        f"DOB: {profile['dob']}    |    ITR Form: {profile['itr_form']}    |    Section: {profile['filing_sec']}",
+        f"Ack No: {profile['ack_no']}    |    Filing Date: {profile['filing_date']}    |    Status: {profile['status']}",
+        f"Bank: {profile['bank']}",
+        f"Address: {profile['address']}",
+        "-" * 72,
+        f"1. Gross Salary: Rs. {profile['salary']:,.2f}",
+        f"2. Business Income ({profile['biz_mode']}): Rs. {profile['biz_profit']:,.2f} "
+        f"(Bank Turn: {profile['turn_dig']:,.0f}, Cash Turn: {profile['turn_cash']:,.0f})",
+        f"3. Capital Gains (STCG 111A + LTCG 112A): Rs. {profile['stcg'] + profile['ltcg']:,.2f}",
+        f"4. Other Sources (Savings + FD + Div): Rs. {profile['sav_int'] + profile['fd_int'] + profile['div']:,.2f}",
+        "-" * 72,
+        f"Recommended Regime: {comp['best_regime']}",
+        f"New Regime -> Total Income: Rs. {comp['new']['total_income']:,.2f} | Gross Tax: Rs. {comp['new']['gross_tax']:,.2f} | Net Payable/(Refund): Rs. {comp['new']['net_payable']:,.2f}",
+        f"Old Regime -> Total Income: Rs. {comp['old']['total_income']:,.2f} | Gross Tax: Rs. {comp['old']['gross_tax']:,.2f} | Net Payable/(Refund): Rs. {comp['old']['net_payable']:,.2f}",
+        f"Taxes Paid (TDS + Adv + SAT): Rs. {comp['taxes_paid']:,.2f}",
+        "-" * 72,
+        f"Balance Sheet Summary -> Total Liabilities: Rs. {bs_totals['liabilities']:,.2f} | Total Assets: Rs. {bs_totals['assets']:,.2f}",
+    ]
+
+    # Try ReportLab PDF
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        c.setFont("Helvetica-Bold", 12)
+        y = 800
+        for idx, line in enumerate(lines):
+            if idx == 1:
+                c.setFont("Helvetica", 9.5)
+            c.drawString(40, y, line[:105])
+            y -= 18
+            if y < 50:
+                c.showPage()
+                c.setFont("Helvetica", 9.5)
+                y = 800
+        c.save()
+        return buf.getvalue(), "pdf"
+    except Exception:
+        pass
+
+    # Try FPDF
+    try:
+        from fpdf import FPDF
+
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=10)
+        for line in lines:
+            safe_line = line.encode("latin-1", "replace").decode("latin-1")
+            pdf.cell(0, 8, txt=safe_line, ln=True)
+        out = pdf.output(dest="S")
+        return (out.encode("latin-1") if isinstance(out, str) else bytes(out)), "pdf"
+    except Exception:
+        pass
+
+    # Clean Printable HTML fallback
+    body_text = "\n".join(lines)
+    html = (
+        "<html><head><meta charset='utf-8'><title>Income Tax Computation</title>"
+        "<style>body{font-family:Arial,sans-serif;padding:24px;line-height:1.6;}pre{font-size:13px;}</style>"
+        "</head><body><h2>Income Tax Computation</h2><pre>"
+        + body_text
+        + "</pre></body></html>"
+    )
+    return html.encode("utf-8"), "html"
+
+
+# ==============================================================================
+# 4. SIDEBAR (MULTI-AI SETTINGS + GOOGLE SHEET TOOLS)
+# ==============================================================================
+with st.sidebar:
+    st.markdown("### Google Sheet Setup")
+    if st.button("Auto-Add Interest & Surcharge Columns", use_container_width=True):
+        ok, msg = ensure_sheet_columns()
+        if ok:
+            st.success(msg)
+        else:
+            st.warning(msg)
+
+    st.text_input(
+        "ITR_Clients Sheet URL / ID (Optional)",
+        key="custom_sheet_url",
+        placeholder="Paste Google Sheet URL if not in secrets",
+    )
+
+    st.divider()
+    st.markdown("### Multi-AI Settings")
+    provider_names = list(PROVIDER_CONFIG.keys())
+    selected_provider = st.selectbox("AI Provider", provider_names, key="ai_provider_sel")
+    model_options = PROVIDER_CONFIG[selected_provider]["models"]
+    selected_model = st.selectbox("AI Model", model_options, key="ai_model_sel")
+    api_key_input = st.text_input("API Key", type="password", key="ai_api_key")
+    custom_endpoint = st.text_input("Custom Endpoint URL (Optional)", key="ai_custom_url")
+
+
+# ==============================================================================
+# 5. MAIN TABS
+# ==============================================================================
+st.title("TaxOne Pro — Income Tax Auto-Fill, Computation & Archive")
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    [
+        "1. AI Auto-Fill, Broker P&L & ITR JSON",
+        "2. CompuTax Entry & Live Comparison",
+        "3. Balance Sheet & P&L",
+        "4. Multi-Year History",
+        "5. Download PDF & JSON",
+    ]
+)
+
+# ------------------------------------------------------------------------------
+# TAB 1: AI AUTO-FILL + BROKER P&L + DIRECT PORTAL ITR JSON UPLOADER
+# ------------------------------------------------------------------------------
+with tab1:
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+        st.subheader("A. AIS / TIS / 26AS / Bank Statement (Multi-AI)")
         ai_files = st.file_uploader(
             "PDF / Excel / CSV upload karein (Multiple files allowed)",
             type=["pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg"],
             accept_multiple_files=True,
-            key="ai_doc_uploader"
+            key="ai_doc_uploader",
         )
         if st.button("Extract Data with Selected AI", type="primary", use_container_width=True):
-            with st.spinner(f"{ai_provider} ({ai_model}) se data extract ho raha hai..."):
-                parsed, err = extract_tax_data_with_ai(ai_files, ai_provider, ai_api_key, ai_model)
+            with st.spinner(f"{selected_provider} ({selected_model}) se data extract ho raha hai..."):
+                extracted, err = extract_tax_data_with_ai(
+                    ai_files, selected_provider, api_key_input, selected_model, custom_endpoint
+                )
                 if err:
                     st.error(err)
                 else:
-                    st.session_state["ai_extracted"] = parsed
+                    st.session_state["ai_extracted"] = extracted
                     st.success("AI Extraction Complete! Neeche Bank/Cash calculator mein review karein.")
 
-        with st.expander("100% Free Mode: Copy Prompt -> Paste JSON (No API Limit)", expanded=False):
-            st.caption("Agar kisi API ki limit khatam ho jaye, toh yeh prompt copy karke free ChatGPT/Gemini website par PDF ke saath bhejein aur mila hua JSON neeche paste karein:")
+        with st.expander("100% Free Mode: Copy Prompt -> Paste JSON (No API Limit)"):
             st.code(EXTRACTION_PROMPT, language="text")
-            pasted_json = st.text_area("Paste AI JSON Output Here", height=120, key="manual_ai_json")
-            if st.button("Load Pasted JSON", use_container_width=True):
+            pasted_json_text = st.text_area("AI se mila JSON yahan paste karein", height=160)
+            if st.button("Load Pasted JSON"):
                 try:
-                    st.session_state["ai_extracted"] = parse_manual_ai_json(pasted_json)
-                    st.success("Pasted JSON successfully load ho gaya!")
+                    parsed_manual = parse_manual_ai_json(pasted_json_text)
+                    st.session_state["ai_extracted"] = parsed_manual
+                    st.success("Manual JSON load ho gaya! Neeche review karke Tab 2 mein fill karein.")
                 except Exception as e:
-                    st.error(str(e))
+                    st.error(f"JSON Parse Error: {e}")
 
-    with c_right:
-        st.markdown("#### B. Universal Broker Tax P&L (Upstox / Zerodha / Groww / Any)")
+    with col_b:
+        st.subheader("B. Universal Broker Tax P&L (Upstox / Zerodha / Groww / Any)")
         broker_file = st.file_uploader(
             "Broker Tax P&L Excel / CSV upload karein (Zero AI Error - Pure Python)",
             type=["xlsx", "xls", "csv"],
-            key="broker_pnl_uploader"
+            key="broker_pnl_uploader",
         )
-        if broker_file is not None:
-            if st.button("Parse Broker Tax P&L", type="primary", use_container_width=True):
-                b_res, b_err = parse_broker_pnl_file(broker_file)
-                if b_err:
-                    st.error(b_err)
-                else:
-                    st.session_state["broker_extracted"] = b_res
-                    st.success(f"Parsed! Recommended Form: **{b_res['recommended_itr']}**")
-
-        b_data = st.session_state.get("broker_extracted")
-        if b_data:
-            bm1, bm2, bm3 = st.columns(3)
-            bm1.metric("Intraday P&L", f"Rs. {fmt_inr(b_data['intraday_pnl'])}")
-            bm2.metric("F&O P&L", f"Rs. {fmt_inr(b_data['fno_pnl'])}")
-            bm3.metric("Trading Turnover", f"Rs. {fmt_inr(b_data['total_trading_turnover'])}")
-            bm4, bm5, bm6 = st.columns(3)
-            bm4.metric("STCG (111A)", f"Rs. {fmt_inr(b_data['stcg_111a'])}")
-            bm5.metric("LTCG (112A)", f"Rs. {fmt_inr(b_data['ltcg_112a'])}")
-            bm6.metric("Brokerage/Charges", f"Rs. {fmt_inr(b_data['charges'])}")
-            if b_data.get("sheet_logs"):
-                with st.expander("Scanned Sheets Breakdown", expanded=False):
-                    st.dataframe(pd.DataFrame(b_data["sheet_logs"]), use_container_width=True)
-
-    # --- BANK + CASH TURNOVER & CUSTOM % PROFIT CALCULATOR (44AD) ---
-    st.markdown("---")
-    st.subheader("Step 2: Bank + Cash Turnover & Custom % Profit Calculator (44AD)")
-
-    ai_res = st.session_state.get("ai_extracted") or {}
-    ai_prof = ai_res.get("profile", {}) or {}
-    ai_inc = ai_res.get("income", {}) or {}
-    ai_ded = ai_res.get("deductions", {}) or {}
-    ai_tax = ai_res.get("taxes", {}) or {}
-
-    if ai_res.get("reconciliation_notes"):
-        with st.expander("AI Reconciliation Notes & Alerts", expanded=True):
-            for note in ai_res["reconciliation_notes"]:
-                st.write(f"- {note}")
-
-    cb1, cb2, cb3, cb4 = st.columns(4)
-    bank_tot_cr = cb1.number_input(
-        "Total Bank Credits (Rs.)",
-        min_value=0.0,
-        value=float(clean_num(ai_inc.get("bank_total_credits", 0))),
-        step=10000.0
-    )
-    non_biz_cr = cb2.number_input(
-        "Less: Non-Business / Contra / Loan",
-        min_value=0.0,
-        value=float(clean_num(ai_inc.get("non_business_credits", 0))),
-        step=5000.0
-    )
-    net_bank_sales = max(0.0, bank_tot_cr - non_biz_cr)
-    cb3.metric("Net Digital/Bank Sales", f"Rs. {fmt_inr(net_bank_sales)}")
-
-    cash_sales = cb4.number_input(
-        "Add: Cash Sales (Manual Entry)",
-        min_value=0.0,
-        value=0.0,
-        step=10000.0
-    )
-
-    pc1, pc2, pc3, pc4 = st.columns(4)
-    dig_pct = pc1.number_input("Digital Profit % (Min 6%)", min_value=6.0, max_value=100.0, value=6.0, step=0.5)
-    cash_pct = pc2.number_input("Cash Profit % (Min 8%)", min_value=8.0, max_value=100.0, value=8.0, step=0.5)
-    extra_profit = pc3.number_input("Add: Extra Profit Amount (Rs.)", min_value=0.0, value=0.0, step=1000.0)
-
-    calc_dig_profit = round(net_bank_sales * (dig_pct / 100.0))
-    calc_cash_profit = round(cash_sales * (cash_pct / 100.0))
-    total_44ad_profit = calc_dig_profit + calc_cash_profit + extra_profit
-    pc4.metric("Final 44AD Profit", f"Rs. {fmt_inr(total_44ad_profit)}")
-
-    st.caption(
-        f"Breakdown: Digital ({dig_pct}% of {fmt_inr(net_bank_sales)} = Rs. {fmt_inr(calc_dig_profit)}) + "
-        f"Cash ({cash_pct}% of {fmt_inr(cash_sales)} = Rs. {fmt_inr(calc_cash_profit)}) + "
-        f"Extra (Rs. {fmt_inr(extra_profit)}) = **Rs. {fmt_inr(total_44ad_profit)}**"
-    )
-
-    if st.button("Fill All Data into Tab 2 (CompuTax Entry)", type="primary", use_container_width=True):
-        b_data = st.session_state.get("broker_extracted") or {}
-        stcg_val = max(clean_num(ai_inc.get("stcg_111a", 0)), clean_num(b_data.get("stcg_111a", 0)))
-        ltcg_val = max(clean_num(ai_inc.get("ltcg_112a", 0)), clean_num(b_data.get("ltcg_112a", 0)))
-        div_val = max(clean_num(ai_inc.get("dividend", 0)), clean_num(b_data.get("dividend", 0)))
-
-        # Decide final business profit & mode
-        trading_biz = (abs(clean_num(b_data.get("intraday_pnl", 0))) > 0 or abs(clean_num(b_data.get("fno_pnl", 0))) > 0)
-        if trading_biz:
-            rec_form = "ITR-3"
-            biz_mode_val = "Regular Books (Synced from Tab 3 P&L)"
-            final_biz_profit = max(0.0, total_44ad_profit + clean_num(b_data.get("net_trading_profit", 0)))
-        else:
-            rec_form = ai_res.get("recommended_itr", "ITR-4 (Sugam)")
-            if (stcg_val > 0 or ltcg_val > 125000) and (net_bank_sales + cash_sales) > 0:
-                rec_form = "ITR-3"
-            elif (stcg_val > 0 or ltcg_val > 125000):
-                rec_form = "ITR-2"
-            biz_mode_val = "44AD - Presumptive Business (6% / 8%)" if (net_bank_sales + cash_sales) > 0 else "No Business Income"
-            final_biz_profit = float(total_44ad_profit)
-
-        apply_autofill_to_session({
-            "inp_name": str(ai_prof.get("name", "")),
-            "inp_pan": str(ai_prof.get("pan", "")).upper(),
-            "inp_dob": str(ai_prof.get("dob", "")),
-            "inp_mobile": str(ai_prof.get("mobile", "")),
-            "inp_email": str(ai_prof.get("email", "")),
-            "inp_address": str(ai_prof.get("address", "")),
-            "inp_bank": str(ai_prof.get("bank_details", "")),
-            "inp_salary": float(clean_num(ai_inc.get("gross_salary", 0))),
-            "inp_turn_dig": float(net_bank_sales),
-            "inp_turn_cash": float(cash_sales),
-            "inp_biz_profit": float(final_biz_profit),
-            "inp_biz_mode": biz_mode_val,
-            "inp_stcg": float(stcg_val),
-            "inp_ltcg": float(ltcg_val),
-            "inp_sav_int": float(clean_num(ai_inc.get("savings_int", 0))),
-            "inp_fd_int": float(clean_num(ai_inc.get("fd_int", 0))),
-            "inp_div": float(div_val),
-            "inp_80c": float(clean_num(ai_ded.get("ded_80c", 0))),
-            "inp_80d": float(clean_num(ai_ded.get("ded_80d", 0))),
-            "inp_tds": float(clean_num(ai_tax.get("tds_paid", 0))),
-            "inp_adv": float(clean_num(ai_tax.get("advance_tax", 0))),
-            "inp_sat": float(clean_num(ai_tax.get("self_asst_tax", 0))),
-            "recommended_itr": rec_form,
-        })
-        st.success("Data Tab 2 (CompuTax Entry) mein fill ho gaya hai! Ab Tab 2 kholkar review/edit karein.")
-
-# ==================== TAB 3: BALANCE SHEET & P&L (AUTO FORMULAS) ====================
-with tab_bs:
-    st.subheader("Trading, Profit & Loss Account & Balance Sheet (Auto Formulas)")
-    st.caption("Yahan bhara gaya data automatically CompuTax PDF, ITR-4 Financial Particulars aur ITR-3 JSON mein sync ho jayega.")
-
-    pl_col, bs_col = st.columns(2)
-    with pl_col:
-        st.markdown("### Trading & Profit & Loss Account")
-        sales = st.number_input("Sales / Gross Receipts (Rs.)", min_value=0.0, value=0.0, step=10000.0, key="bs_sales")
-        closing_stock = st.number_input("Closing Stock / Inventories (Rs.)", min_value=0.0, value=0.0, step=5000.0, key="bs_cl_stk")
-        opening_stock = st.number_input("Opening Stock (Rs.)", min_value=0.0, value=0.0, step=5000.0, key="bs_op_stk")
-        purchases = st.number_input("Purchases (Rs.)", min_value=0.0, value=0.0, step=10000.0, key="bs_purch")
-        direct_exp = st.number_input("Direct Expenses (Freight, Wages, Power)", min_value=0.0, value=0.0, step=1000.0, key="bs_dir_exp")
-
-        gross_profit = (sales + closing_stock) - (opening_stock + purchases + direct_exp)
-        st.info(f"**Auto Gross Profit:** Rs. {fmt_inr(gross_profit)}")
-
-        other_biz_inc = st.number_input("Other Business Income (Commission, Discount)", min_value=0.0, value=0.0, step=1000.0, key="bs_oth_inc")
-        indirect_exp = st.number_input("Indirect Expenses (Rent, Salary, Admin, Interest)", min_value=0.0, value=0.0, step=1000.0, key="bs_ind_exp")
-        depreciation = st.number_input("Depreciation (As per IT Act)", min_value=0.0, value=0.0, step=1000.0, key="bs_dep")
-
-        net_profit_pl = gross_profit + other_biz_inc - indirect_exp - depreciation
-        st.success(f"**Auto Net Profit (P&L):** Rs. {fmt_inr(net_profit_pl)}")
-
-    with bs_col:
-        st.markdown("### Balance Sheet (As on 31st March)")
-        st.markdown("**Sources of Funds (Liabilities)**")
-        op_capital = st.number_input("Opening Capital (Rs.)", value=0.0, step=10000.0, key="bs_op_cap")
-        drawings = st.number_input("Less: Drawings / Personal Withdrawals", min_value=0.0, value=0.0, step=5000.0, key="bs_draw")
-        closing_capital = op_capital + net_profit_pl - drawings
-        st.caption(f"Auto Closing Capital (Opening + Net Profit - Drawings): **Rs. {fmt_inr(closing_capital)}**")
-
-        secured_loans = st.number_input("Secured Loans (Bank OD / CC / Term Loan)", min_value=0.0, value=0.0, step=10000.0, key="bs_sec_ln")
-        unsecured_loans = st.number_input("Unsecured Loans (Family / Friends / NBFC)", min_value=0.0, value=0.0, step=10000.0, key="bs_unsec_ln")
-        creditors = st.number_input("Sundry Creditors", min_value=0.0, value=0.0, step=5000.0, key="bs_cred")
-        other_liab = st.number_input("Advances / Other Current Liabilities", min_value=0.0, value=0.0, step=5000.0, key="bs_oth_liab")
-
-        tot_liab = closing_capital + secured_loans + unsecured_loans + creditors + other_liab
-
-        st.markdown("**Application of Funds (Assets)**")
-        fixed_assets = st.number_input("Fixed Assets (Net Block after Dep.)", min_value=0.0, value=0.0, step=10000.0, key="bs_fa")
-        investments = st.number_input("Investments (Mutual Funds, Shares, FD)", min_value=0.0, value=0.0, step=5000.0, key="bs_inv")
-        debtors = st.number_input("Sundry Debtors", min_value=0.0, value=0.0, step=5000.0, key="bs_debt")
-        cash_in_hand = st.number_input("Cash in Hand (As on 31 March)", min_value=0.0, value=0.0, step=1000.0, key="bs_cash")
-        bank_bal = st.number_input("Balance with Banks (As on 31 March)", min_value=0.0, value=0.0, step=1000.0, key="bs_bank")
-        other_assets = st.number_input("Loans, Advances & Other Assets (GST/TDS)", min_value=0.0, value=0.0, step=1000.0, key="bs_oth_ast")
-
-        tot_assets = fixed_assets + investments + closing_stock + debtors + cash_in_hand + bank_bal + other_assets
-
-        diff_bs = round(tot_assets - tot_liab, 2)
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Total Liabilities", f"Rs. {fmt_inr(tot_liab)}")
-        m2.metric("Total Assets", f"Rs. {fmt_inr(tot_assets)}")
-        m3.metric("Difference", f"Rs. {fmt_inr(diff_bs)}")
-        if abs(diff_bs) < 1:
-            st.success("Balance Sheet Tallied (Difference = 0)")
-        else:
-            st.warning(f"Balance Sheet mein Rs. {fmt_inr(abs(diff_bs))} ka difference hai — kripya check karein.")
-
-    st.session_state["bs_pl_data"] = {
-        "sales": sales, "opening_stock": opening_stock, "purchases": purchases,
-        "direct_exp": direct_exp, "closing_stock": closing_stock, "gross_profit": gross_profit,
-        "other_biz_inc": other_biz_inc, "indirect_exp": indirect_exp, "depreciation": depreciation,
-        "net_profit": net_profit_pl, "capital": closing_capital,
-        "secured_loans": secured_loans, "unsecured_loans": unsecured_loans,
-        "creditors": creditors, "other_liab": other_liab, "tot_liab": tot_liab,
-        "fixed_assets": fixed_assets, "investments": investments, "debtors": debtors,
-        "cash_in_hand": cash_in_hand, "bank_bal": bank_bal, "other_assets": other_assets,
-        "tot_assets": tot_assets
-    }
-
-# ==================== TAB 2: COMPUTAX ENTRY & LIVE COMPARISON ====================
-with tab_comp:
-    party_options = ["-- New Client --"]
-    party_map = {}
-    if not clients_df.empty and "PAN" in clients_df.columns:
-        name_col = next((c for c in ["Name", "Client_Name", "Assessee_Name"] if c in clients_df.columns), None)
-        for _, r in clients_df.iterrows():
-            p_val = str(r.get("PAN", "")).upper().strip()
-            n_val = str(r.get(name_col, "")).strip() if name_col else ""
-            if p_val:
-                lbl = f"{p_val} - {n_val}" if n_val else p_val
-                if lbl not in party_map:
-                    party_options.append(lbl)
-                    party_map[lbl] = (p_val, n_val)
-
-    tb1, tb2, tb3, tb4 = st.columns([1.5, 1, 1, 1])
-    with tb1:
-        sel_party = st.selectbox("Select Party (Load Prev Year)", party_options)
-    with tb2:
-        fy_options = list(rules_dict.keys())
-        fy_sel = st.selectbox("Financial Year", fy_options, index=0)
-    with tb3:
-        pdf_regime = st.selectbox("Regime Option", ["Auto (Best Regime)", "New", "Old"])
-    with tb4:
-        itr_list = ["ITR-1 (Sahaj)", "ITR-2", "ITR-3", "ITR-4 (Sugam)"]
-        default_itr = st.session_state.get("recommended_itr", "ITR-4 (Sugam)")
-        itr_sel = st.selectbox(
-            "ITR Form",
-            itr_list,
-            index=itr_list.index(default_itr) if default_itr in itr_list else 0
-        )
-
-    loaded_pan, loaded_name = party_map.get(sel_party, ("", ""))
-    if loaded_pan and not st.session_state.get("inp_pan"):
-        st.session_state["inp_pan"] = loaded_pan
-        st.session_state["inp_name"] = loaded_name
-
-    left_col, right_col = st.columns([1.35, 1.0], gap="medium")
-
-    with left_col:
-        with st.expander("Assessee Profile & Bank Details (CompuTax Header)", expanded=True):
-            p1, p2, p3 = st.columns(3)
-            name = p1.text_input("Name of Assessee*", key="inp_name")
-            pan = p2.text_input("PAN*", key="inp_pan").upper()
-            father_name = p3.text_input("Father's Name", value="")
-
-            p4, p5, p6 = st.columns(3)
-            dob = p4.text_input("DOB (DD/MM/YYYY)", key="inp_dob")
-            gender = p5.selectbox("Gender", ["Male", "Female", "Other"])
-            status = p6.selectbox("Status", ["Individual", "HUF"])
-
-            p7, p8, p9 = st.columns(3)
-            mobile = p7.text_input("Mobile No.", key="inp_mobile")
-            email = p8.text_input("E-Mail", key="inp_email")
-            ward = p9.text_input("Ward / A.O. Code", value="WARD 1(4)(1) RISHIKESH")
-
-            p10, p11 = st.columns([2, 1])
-            address = p10.text_input("Full Address", key="inp_address")
-            gstin = p11.text_input("GSTIN No.", value="")
-
-            p12, p13 = st.columns(2)
-            trade_name = p12.text_input("Trade Name / Business", value="")
-            bank_details = p13.text_input("Bank Name, A/C No, IFSC", key="inp_bank")
-
-        st.markdown("#### Income Heads (Chapter IV)")
-        gross_salary = st.number_input("1. Gross Salary (Rs.)", min_value=0.0, step=1000.0, key="inp_salary")
-
-        with st.expander("2. House Property (Chapter IV C)", expanded=False):
-            hp_address = st.text_input("Property Address", value="")
-            hp1, hp2, hp3 = st.columns(3)
-            hp_rent = hp1.number_input("Annual Rent u/s 23", min_value=0.0, value=0.0, step=1000.0)
-            hp_muni_tax = hp2.number_input("Municipal Tax", min_value=0.0, value=0.0, step=500.0)
-            hp_interest = hp3.number_input("Loan Interest 24(b)", min_value=0.0, value=0.0, step=1000.0)
-
-        biz_modes = [
-            "44AD - Presumptive Business (6% / 8%)",
-            "44ADA - Presumptive Profession (50%)",
-            "44AE - Transport / Goods Carriage",
-            "Regular Books (Synced from Tab 3 P&L)",
-            "No Business Income"
-        ]
-        biz_mode = st.selectbox("3. Business / Profession Mode", biz_modes, key="inp_biz_mode")
-
-        pl_np = max(0.0, float(st.session_state.get("bs_pl_data", {}).get("net_profit", 0.0)))
-        turn_digital = turn_cash = ada_digital = ada_cash = 0.0
-        ada_code = "16002"
-        ae_vehicles = []
-        is_44ad = False
-        biz_type = "NONE"
-
-        if biz_mode.startswith("44AD "):
-            biz_type = "44AD"
-            is_44ad = True
-            t1, t2, t3 = st.columns(3)
-            turn_digital = t1.number_input("Digital Turnover (6%)", min_value=0.0, step=10000.0, key="inp_turn_dig")
-            turn_cash = t2.number_input("Cash Turnover (8%)", min_value=0.0, step=10000.0, key="inp_turn_cash")
-            min_44ad = round(turn_digital * 0.06 + turn_cash * 0.08)
-            st.caption(f"Minimum Deemed Profit u/s 44AD (6%/8%): Rs. {fmt_inr(min_44ad)}")
-            business_profit = t3.number_input("44AD Profit Declared", min_value=0.0, step=1000.0, key="inp_biz_profit")
-            if business_profit < min_44ad and (turn_digital + turn_cash) > 0:
-                st.warning(f"Declared profit ({fmt_inr(business_profit)}) minimum 44AD limit ({fmt_inr(min_44ad)}) se kam hai!")
-        elif biz_mode.startswith("44ADA"):
-            biz_type = "44ADA"
-            is_44ad = True
-            a1, a2, a3 = st.columns(3)
-            ada_digital = a1.number_input("44ADA Digital Receipts", min_value=0.0, value=0.0, step=10000.0)
-            ada_cash = a2.number_input("44ADA Cash Receipts", min_value=0.0, value=0.0, step=10000.0)
-            min_ada = round((ada_digital + ada_cash) * 0.50)
-            business_profit = a3.number_input("44ADA Profit (Min 50%)", min_value=0.0, value=float(min_ada), step=1000.0)
-            ada_code = st.selectbox(
-                "Profession Code (44ADA)",
-                ["16002 - Accounting / Auditing", "16001 - Legal Profession", "16003 - Tax Consultancy",
-                 "16019_1 - Medical Profession", "14001 - Software Development", "16005 - Engineering / Tech"]
-            ).split(" - ")[0]
-        elif biz_mode.startswith("44AE"):
-            biz_type = "44AE"
-            is_44ad = False
-            st.caption("44AE Auto Rule: >12 Ton = Rs. 1,000/ton/month | <=12 Ton = Rs. 7,500/month (Max 10 Vehicles)")
-            ae_df = st.data_editor(
-                pd.DataFrame([{"reg_no": "", "status": "OWN", "tonnage": 10, "months": 12, "income": 90000}]),
-                num_rows="dynamic", key="ae_editor", use_container_width=True
-            )
-            auto_ae_total = 0.0
-            for row in ae_df.to_dict("records"):
-                reg = str(row.get("reg_no", "")).strip()
-                if reg:
-                    ton = clean_num(row.get("tonnage", 0))
-                    mth = max(1, min(12, clean_num(row.get("months", 12))))
-                    min_v = (ton * 1000 * mth) if ton > 12 else (7500 * mth)
-                    decl_v = max(min_v, clean_num(row.get("income", min_v)))
-                    auto_ae_total += decl_v
-                    ae_vehicles.append({
-                        "reg_no": reg, "status": row.get("status", "OWN"),
-                        "tonnage": ton, "months": mth, "income": decl_v
-                    })
-            business_profit = st.number_input("Total 44AE Presumptive Income", min_value=0.0, value=float(auto_ae_total), step=1000.0)
-        elif biz_mode.startswith("Regular"):
-            biz_type = "REGULAR"
-            business_profit = st.number_input("3. Business Net Profit (Synced from Tab 3)", min_value=0.0, value=pl_np, step=1000.0)
-        else:
-            biz_type = "NONE"
-            business_profit = 0.0
-
-        cg1, cg2 = st.columns(2)
-        stcg_111a = cg1.number_input("4a. STCG u/s 111A (20%)", min_value=0.0, step=1000.0, key="inp_stcg")
-        ltcg_112a = cg2.number_input("4b. LTCG u/s 112A (12.5%)", min_value=0.0, step=1000.0, key="inp_ltcg")
-
-        os1, os2, os3 = st.columns(3)
-        savings_int = os1.number_input("5a. Savings Bank Int.", min_value=0.0, step=100.0, key="inp_sav_int")
-        fd_int = os2.number_input("5b. FD / Other Int.", min_value=0.0, step=100.0, key="inp_fd_int")
-        dividend = os3.number_input("5c. Dividend", min_value=0.0, step=10.0, key="inp_div")
-        other_sources = savings_int + fd_int + dividend
-
-        st.markdown("#### Chapter VI-A Deductions & Prepaid Taxes")
-        d1, d2, d3, d4 = st.columns(4)
-        ded_80c = d1.number_input("80C", min_value=0.0, step=1000.0, key="inp_80c")
-        ded_80d = d2.number_input("80D", min_value=0.0, step=1000.0, key="inp_80d")
-        ded_80tta = d3.number_input("80TTA", min_value=0.0, value=min(10000.0, savings_int), step=100.0)
-        ded_other = d4.number_input("Other Ded.", min_value=0.0, value=0.0, step=500.0)
-
-        with st.expander("Prepaid Taxes, Filing Dates (Auto 234A/B/C/F) & Challans", expanded=False):
-            tx1, tx2, tx3 = st.columns(3)
-            tds_paid = tx1.number_input("TDS / TCS Paid", min_value=0.0, step=500.0, key="inp_tds")
-            advance_tax = tx2.number_input("Advance Tax Paid", min_value=0.0, step=1000.0, key="inp_adv")
-            self_asst_tax = tx3.number_input("Self Asst. Tax (140A)", min_value=0.0, step=500.0, key="inp_sat")
-
-            auto_interest = st.checkbox("Auto-Calculate Interest u/s 234A/B/C & Fee 234F", value=True)
-            dt1, dt2 = st.columns(2)
-            default_due = "31/08/2026" if ("ITR-3" in itr_sel or "ITR-4" in itr_sel) else "31/07/2026"
-            due_date_str = dt1.text_input("Due Date (DD/MM/YYYY)", value=default_due)
-            filing_date_str = dt2.text_input("Filing Date (DD/MM/YYYY)", value=date.today().strftime("%d/%m/%Y"))
-
-            int_234a = int_234b = int_234c = fee_234f = 0.0
-            if not auto_interest:
-                in1, in2, in3, in4 = st.columns(4)
-                int_234a = in1.number_input("234A", min_value=0.0, value=0.0, step=10.0)
-                int_234b = in2.number_input("234B", min_value=0.0, value=0.0, step=10.0)
-                int_234c = in3.number_input("234C", min_value=0.0, value=0.0, step=10.0)
-                fee_234f = in4.number_input("234F", min_value=0.0, value=0.0, step=500.0)
-
-            ch_df = st.data_editor(
-                pd.DataFrame([{"bsr": "", "date": "", "challan_no": "", "bank": "", "amount": 0.0}]),
-                num_rows="dynamic", key="ch_editor", use_container_width=True
-            )
-
-    # --- LIVE AUTO CALCULATION FOR RIGHT PANEL ---
-    challan_list = [r for r in ch_df.to_dict("records") if clean_num(r.get("amount")) > 0]
-    live_data = {
-        "gross_salary": gross_salary, "hp_rent": hp_rent, "hp_muni_tax": hp_muni_tax,
-        "hp_interest": hp_interest, "is_44ad": is_44ad, "biz_type": biz_type,
-        "turn_digital": turn_digital, "turn_cash": turn_cash,
-        "ada_digital": ada_digital, "ada_cash": ada_cash, "ada_code": ada_code,
-        "ae_vehicles": ae_vehicles, "business_profit": business_profit,
-        "stcg_111a": stcg_111a, "ltcg_112a": ltcg_112a,
-        "savings_int": savings_int, "fd_int": fd_int, "dividend": dividend,
-        "other_sources": other_sources,
-        "ded_80c": ded_80c, "ded_80d": ded_80d, "ded_80tta": ded_80tta, "ded_other": ded_other,
-        "tds_paid": tds_paid, "advance_tax": advance_tax, "self_asst_tax": self_asst_tax,
-        "auto_interest": auto_interest, "due_date": due_date_str, "filing_date": filing_date_str,
-        "int_234a": int_234a, "int_234b": int_234b, "int_234c": int_234c, "fee_234f": fee_234f,
-        "challan_list": challan_list,
-        "bs_pl": st.session_state.get("bs_pl_data", {})
-    }
-    fy_rules = rules_dict.get(fy_sel, DEFAULT_RULES["2025-26"])
-    res_old = compute_tax_for_regime(live_data, fy_rules["Old"], "Old", dob_str=dob, fy_str=fy_sel)
-    res_new = compute_tax_for_regime(live_data, fy_rules["New"], "New", dob_str=dob, fy_str=fy_sel)
-
-    if pdf_regime == "Old":
-        sel_res, oth_res = res_old, res_new
-    elif pdf_regime == "New":
-        sel_res, oth_res = res_new, res_old
-    else:
-        sel_res, oth_res = (res_old, res_new) if res_old["total_tax_liability"] < res_new["total_tax_liability"] else (res_new, res_old)
-
-    with right_col:
-        prev_rec = get_prev_year_record(clients_df, pan, fy_sel)
-        prev_fy_lbl = f"Prev ({prev_rec.get('FY', 'Old')})" if prev_rec else "Prev Year"
-
-        st.markdown(f"### Live Comparison: FY {fy_sel} vs {prev_fy_lbl}")
-        st.caption(f"Active Regime: **{sel_res['regime']} Regime** | Alternate ({oth_res['regime']}) Tax: Rs. {fmt_inr(oth_res['total_tax_liability'])}")
-
-        p_sal = clean_num(prev_rec.get("Salary", 0)) if prev_rec else 0
-        p_hp = clean_num(prev_rec.get("House_Property", 0)) if prev_rec else 0
-        p_biz = clean_num(prev_rec.get("Business", 0)) if prev_rec else 0
-        p_cg = (clean_num(prev_rec.get("STCG", 0)) + clean_num(prev_rec.get("LTCG", 0))) if prev_rec else 0
-        p_os = clean_num(prev_rec.get("Other_Sources", 0)) if prev_rec else 0
-        p_gti = p_sal + p_hp + p_biz + p_cg + p_os
-        p_ded = clean_num(prev_rec.get("Deductions", 0)) if prev_rec else 0
-        p_tax = clean_num(prev_rec.get("Tax_Payable", 0)) if prev_rec else 0
-
-        c_cg = sel_res["stcg"] + sel_res["ltcg"]
-        yoy_rows = [
-            ("Salary (Net)", fmt_inr(sel_res["net_salary"]), fmt_inr(p_sal), pct_change_str(sel_res["net_salary"], p_sal)),
-            ("House Property", fmt_inr(sel_res["net_hp"]), fmt_inr(p_hp), pct_change_str(sel_res["net_hp"], p_hp)),
-            ("Business / Prof.", fmt_inr(sel_res["business_profit"]), fmt_inr(p_biz), pct_change_str(sel_res["business_profit"], p_biz)),
-            ("Capital Gains", fmt_inr(c_cg), fmt_inr(p_cg), pct_change_str(c_cg, p_cg)),
-            ("Other Sources", fmt_inr(sel_res["other_sources"]), fmt_inr(p_os), pct_change_str(sel_res["other_sources"], p_os)),
-            ("Gross Total Income", fmt_inr(sel_res["gti"]), fmt_inr(p_gti), pct_change_str(sel_res["gti"], p_gti)),
-            ("Deductions (VI-A)", fmt_inr(sel_res["allowable_ded"]), fmt_inr(p_ded), pct_change_str(sel_res["allowable_ded"], p_ded)),
-            ("Total Income (288A)", fmt_inr(sel_res["total_income_rounded"]), "-", "-"),
-            ("Total Tax Liability", fmt_inr(sel_res["total_tax_liability"]), fmt_inr(p_tax), pct_change_str(sel_res["total_tax_liability"], p_tax)),
-            ("Interest (234A/B/C/F)", fmt_inr(sel_res["total_interest"]), "-", "-"),
-            ("Net Payable/(Refund)", fmt_inr(sel_res["net_payable_rounded"]), "-", "-"),
-        ]
-        yoy_df = pd.DataFrame(yoy_rows, columns=["Head", f"FY {fy_sel}", prev_fy_lbl, "Change %"])
-        st.dataframe(yoy_df, hide_index=True, use_container_width=True, height=425)
-
-        if st.button("Save to Sheet, Generate PDF & Prepare JSON", type="primary", use_container_width=True):
-            if not name or not pan:
-                st.error("Kripya Client Name aur PAN zaroor bharein.")
+        if broker_file is not None and st.button("Parse Broker Tax P&L", use_container_width=True):
+            if broker_parser is not None:
+                try:
+                    parse_fn = (
+                        getattr(broker_parser, "parse_broker_pnl", None)
+                        or getattr(broker_parser, "parse_tax_pnl", None)
+                        or getattr(broker_parser, "extract_broker_pnl", None)
+                    )
+                    if callable(parse_fn):
+                        b_res = parse_fn(broker_file)
+                        st.session_state["broker_parsed"] = b_res
+                        st.success("Broker P&L parsed! Neeche Fill button se Tab 2 mein sync karein.")
+                        st.json(b_res)
+                    else:
+                        st.warning("broker_parser.py mein parse function nahi mila.")
+                except Exception as e:
+                    st.error(f"Broker Parser Error: {e}")
             else:
-                final_itr = itr_sel
-                if business_profit > 0 and final_itr == "ITR-1 (Sahaj)":
-                    final_itr = "ITR-4 (Sugam)" if biz_type in ("44AD", "44ADA", "44AE") else "ITR-3"
+                st.info("broker_parser.py repo mein nahi mila; STCG/LTCG seedha Tab 2 mein bhi daal sakte hain.")
 
-                profile = {
-                    "name": name, "pan": pan, "father_name": father_name, "dob": dob,
-                    "gender": gender, "status": status, "res_status": "Resident",
-                    "mobile": mobile, "email": email, "ward": ward, "address": address,
-                    "gstin": gstin, "trade_name": trade_name, "bank_details": bank_details,
-                    "filing_status": "Original", "hp_address": hp_address
-                }
-                st.session_state["last_computation"] = {
-                    "itr_form": final_itr, "fy_sel": fy_sel,
-                    "profile": profile, "data": live_data, "sel_res": sel_res
-                }
+    st.divider()
 
-                pdf_bytes = generate_computax_pdf(profile, live_data, sel_res, oth_res, fy_sel, final_itr)
-                st.session_state["last_pdf_bytes"] = pdf_bytes
-                st.session_state["last_pdf_name"] = f"Computation_{name.replace(' ', '_')}_{fy_sel}.pdf"
-
-                save_row = {
-                    "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    "PAN": pan, "Name": name, "FY": fy_sel, "ITR_Form": final_itr,
-                    "Salary": gross_salary, "House_Property": sel_res["net_hp"],
-                    "Business": business_profit, "STCG": stcg_111a, "LTCG": ltcg_112a,
-                    "Other_Sources": other_sources,
-                    "Deductions": ded_80c + ded_80d + ded_80tta + ded_other,
-                    "Best_Regime": sel_res["regime"],
-                    "Tax_Payable": sel_res["total_tax_liability"],
-                }
-                ok, msg = save_client_to_sheet(save_row)
-                if ok:
-                    st.toast(msg)
-                    st.cache_data.clear()
-                else:
-                    st.warning(msg)
-                st.success(f"Done! Form: **{final_itr}** — PDF neeche se aur JSON Tab 5 se download karein.")
-
-        if "last_pdf_bytes" in st.session_state:
-            st.download_button(
-                label="Download CompuTax Computation + Balance Sheet (PDF)",
-                data=st.session_state["last_pdf_bytes"],
-                file_name=st.session_state["last_pdf_name"],
-                mime="application/pdf",
-                use_container_width=True
+    # --- SECTION C: DIRECT PORTAL ITR JSON (ITR-1 TO ITR-7) ---
+    st.subheader("C. Direct ITR JSON Auto-Fill & Compute (ITR-1, ITR-2, ITR-3, ITR-4, ITR-5/6/7)")
+    if _JSON_PARSER_ERR:
+        st.error(f"itr_json_parser.py load nahi hua: {_JSON_PARSER_ERR}")
+    else:
+        itr_json_file = st.file_uploader(
+            "Income Tax Portal se download ki hui Filed/Draft ITR JSON upload karein",
+            type=["json"],
+            key="portal_itr_json_uploader",
+        )
+        c_opt1, c_opt2 = st.columns([2, 1])
+        with c_opt1:
+            auto_save_on_json = st.checkbox(
+                "Valid PAN milne par ITR_Clients Google Sheet mein turant Auto-Save bhi karein",
+                value=True,
+                key="json_auto_save_chk",
+            )
+        with c_opt2:
+            manual_ack_override = st.text_input(
+                "Ack No (Optional — agar JSON mein na ho)",
+                placeholder="e.g. 794378710311226",
+                key="json_ack_override",
             )
 
-# ==================== TAB 4: MULTI-YEAR HISTORY ====================
-with tab_hist:
-    st.subheader("Client Multi-Year History & Comparison")
-    if clients_df.empty:
-        st.info("Abhi `ITR_Clients` sheet mein koi saved client record nahi hai.")
-    else:
-        pan_col = "PAN" if "PAN" in clients_df.columns else clients_df.columns[0]
-        name_col = next((c for c in ["Name", "Client_Name", "Assessee_Name"] if c in clients_df.columns), None)
-        clients_df["Client_Label"] = (
-            clients_df[pan_col].astype(str) + " - " + clients_df[name_col].astype(str)
-            if name_col else clients_df[pan_col].astype(str)
+        if itr_json_file is not None and st.button(
+            "Auto-Fill Tab 2 & Tab 3 + Compute + Save", type="primary", use_container_width=True
+        ):
+            try:
+                raw_json_str = itr_json_file.getvalue().decode("utf-8", errors="ignore")
+                parsed = parse_uploaded_json_for_autofill(raw_json_str)
+
+                # If filename looks like Ack No (12+ digits) and JSON has no AckNo, auto-pick it
+                fname_digits = re.sub(r"\D", "", itr_json_file.name.rsplit(".", 1)[0])
+                if manual_ack_override.strip():
+                    parsed["meta"]["ack_no"] = manual_ack_override.strip()
+                elif not parsed["meta"].get("ack_no") and len(fname_digits) >= 12:
+                    parsed["meta"]["ack_no"] = fname_digits
+
+                sf = parsed["session_fields"]
+                meta = parsed["meta"]
+                bs = parsed.get("balance_sheet") or {}
+
+                comp_now = compute_tax_comparison(
+                    ay=meta.get("assessment_year") or "2026-27",
+                    gross_salary=sf.get("inp_salary", 0.0),
+                    biz_profit=sf.get("inp_biz_profit", 0.0),
+                    stcg_111a=sf.get("inp_stcg", 0.0),
+                    ltcg_112a=sf.get("inp_ltcg", 0.0),
+                    savings_int=sf.get("inp_sav_int", 0.0),
+                    fd_int=sf.get("inp_fd_int", 0.0),
+                    dividend=sf.get("inp_div", 0.0),
+                    ded_80c=sf.get("inp_80c", 0.0),
+                    ded_80d=sf.get("inp_80d", 0.0),
+                    tds_paid=sf.get("inp_tds", 0.0),
+                    adv_tax=sf.get("inp_adv", 0.0),
+                    sat_tax=sf.get("inp_sat", 0.0),
+                )
+                st.session_state["last_computation"] = comp_now
+                st.session_state["ai_extracted"] = parsed
+
+                if auto_save_on_json:
+                    row_base, row_err = build_sheet_archive_row(
+                        parsed,
+                        tax_payable=comp_now["best_net_payable"],
+                        best_regime=comp_now["best_regime"],
+                    )
+                    if row_err:
+                        st.warning(row_err)
+                    else:
+                        full_row = {
+                            **row_base,
+                            "Gross_Salary": sf.get("inp_salary", 0.0),
+                            "Business_Turnover": sf.get("inp_turn_dig", 0.0) + sf.get("inp_turn_cash", 0.0),
+                            "Business_Profit": sf.get("inp_biz_profit", 0.0),
+                            "Capital_Gains": sf.get("inp_stcg", 0.0) + sf.get("inp_ltcg", 0.0),
+                            "Other_Sources": sf.get("inp_sav_int", 0.0) + sf.get("inp_fd_int", 0.0) + sf.get("inp_div", 0.0),
+                            "Deductions": comp_now["best_deductions"],
+                            "Total_Income": meta.get("total_income") or comp_now["best_total_income"],
+                            "Interest_234ABC": 0.0,
+                            "Surcharge": comp_now["best_surcharge"],
+                            "TDS_Paid": sf.get("inp_tds", 0.0),
+                            "Advance_Self_Tax": sf.get("inp_adv", 0.0) + sf.get("inp_sat", 0.0),
+                        }
+                        ok_s, msg_s = save_client_to_sheet(full_row)
+                        st.session_state["last_json_save_msg"] = (ok_s, msg_s)
+
+                queue_autofill_to_session(
+                    sf,
+                    meta_dict=meta,
+                    bs_dict=bs,
+                    recommended_itr=parsed.get("recommended_itr"),
+                )
+                st.rerun()
+            except Exception as e:
+                st.error(f"ITR JSON Auto-Fill Error: {e}")
+
+        if st.session_state.get("last_json_save_msg"):
+            ok_s, msg_s = st.session_state.pop("last_json_save_msg")
+            if ok_s:
+                st.success(f"Auto-Fill complete! Tab 2 & Tab 3 bhar gaye hain. {msg_s}")
+            else:
+                st.warning(f"Tab 2 & Tab 3 bhar gaye, lekin sheet warning: {msg_s}")
+
+    st.divider()
+
+    # --- STEP 2: BANK + CASH TURNOVER & 44AD CALCULATOR ---
+    st.subheader("Step 2: Bank + Cash Turnover & Custom % Profit Calculator (44AD)")
+    ext = st.session_state.get("ai_extracted") or {}
+    ext_inc = ext.get("income") if isinstance(ext.get("income"), dict) else {}
+    ext_notes = ext.get("reconciliation_notes") or []
+
+    if ext_notes:
+        notes_str = "\n- ".join(str(n) for n in ext_notes)
+        st.info("AI Reconciliation Notes:\n- " + notes_str)
+
+    c1, c2, c3, c4 = st.columns(4)
+    bank_tot = c1.number_input(
+        "Bank Total Credits (Rs.)",
+        value=float(ext_inc.get("bank_total_credits") or st.session_state["inp_turn_dig"] or 0.0),
+        step=1000.0,
+    )
+    non_biz = c2.number_input(
+        "Non-Business Credits (Self/Loan)",
+        value=float(ext_inc.get("non_business_credits") or 0.0),
+        step=1000.0,
+    )
+    cash_sales = c3.number_input(
+        "Cash Sales / Turnover (Rs.)",
+        value=float(st.session_state["inp_turn_cash"] or 0.0),
+        step=1000.0,
+    )
+    net_dig_turn = max(0.0, bank_tot - non_biz)
+    c4.metric("Net Digital Turnover", f"Rs. {net_dig_turn:,.0f}")
+
+    p1, p2, p3 = st.columns(3)
+    dig_pct = p1.number_input("Digital Profit % (Min 6%)", value=6.0, min_value=0.0, max_value=100.0, step=0.5)
+    cash_pct = p2.number_input("Cash Profit % (Min 8%)", value=8.0, min_value=0.0, max_value=100.0, step=0.5)
+    calc_44ad_profit = round((net_dig_turn * dig_pct / 100.0) + (cash_sales * cash_pct / 100.0), 2)
+    p3.metric("Estimated 44AD Profit", f"Rs. {calc_44ad_profit:,.2f}")
+
+    if st.button("Fill All Data into Tab 2 (CompuTax Entry)", use_container_width=True):
+        prof = ext.get("profile") if isinstance(ext.get("profile"), dict) else {}
+        ded = ext.get("deductions") if isinstance(ext.get("deductions"), dict) else {}
+        tax = ext.get("taxes") if isinstance(ext.get("taxes"), dict) else {}
+        brk = st.session_state.get("broker_parsed") or {}
+
+        fields_to_push = {
+            "inp_name": prof.get("name", st.session_state["inp_name"]),
+            "inp_pan": str(prof.get("pan", st.session_state["inp_pan"])).upper(),
+            "inp_dob": prof.get("dob", st.session_state["inp_dob"]),
+            "inp_mobile": prof.get("mobile", st.session_state["inp_mobile"]),
+            "inp_email": prof.get("email", st.session_state["inp_email"]),
+            "inp_address": prof.get("address", st.session_state["inp_address"]),
+            "inp_bank": prof.get("bank_details", st.session_state["inp_bank"]),
+            "inp_salary": float(ext_inc.get("gross_salary") or st.session_state["inp_salary"] or 0.0),
+            "inp_turn_dig": net_dig_turn,
+            "inp_turn_cash": cash_sales,
+            "inp_biz_profit": calc_44ad_profit,
+            "inp_biz_mode": "44AD - Presumptive Business (6% / 8%)"
+            if (net_dig_turn + cash_sales + calc_44ad_profit) > 0
+            else "No Business Income",
+            "inp_stcg": float(brk.get("stcg_111a") or ext_inc.get("stcg_111a") or st.session_state["inp_stcg"] or 0.0),
+            "inp_ltcg": float(brk.get("ltcg_112a") or ext_inc.get("ltcg_112a") or st.session_state["inp_ltcg"] or 0.0),
+            "inp_sav_int": float(ext_inc.get("savings_int") or st.session_state["inp_sav_int"] or 0.0),
+            "inp_fd_int": float(ext_inc.get("fd_int") or st.session_state["inp_fd_int"] or 0.0),
+            "inp_div": float(ext_inc.get("dividend") or st.session_state["inp_div"] or 0.0),
+            "inp_80c": float(ded.get("ded_80c") or st.session_state["inp_80c"] or 0.0),
+            "inp_80d": float(ded.get("ded_80d") or st.session_state["inp_80d"] or 0.0),
+            "inp_tds": float(tax.get("tds_paid") or st.session_state["inp_tds"] or 0.0),
+            "inp_adv": float(tax.get("advance_tax") or st.session_state["inp_adv"] or 0.0),
+            "inp_sat": float(tax.get("self_asst_tax") or st.session_state["inp_sat"] or 0.0),
+        }
+        queue_autofill_to_session(fields_to_push, recommended_itr=ext.get("recommended_itr"))
+        st.rerun()
+
+
+# ------------------------------------------------------------------------------
+# TAB 2: COMPUTAX ENTRY & LIVE COMPARISON
+# ------------------------------------------------------------------------------
+with tab2:
+    clients_df, sheet_err = load_clients_df()
+    party_options = ["-- New Client --"]
+    if not clients_df.empty and "PAN" in clients_df.columns:
+        unique_parties = clients_df.drop_duplicates(subset=["PAN"], keep="last")
+        for _, r in unique_parties.iterrows():
+            party_options.append(f"{r.get('Name', '')} ({r.get('PAN', '')})")
+
+    sel_party = st.selectbox(
+        "Select Party (Load Prev Year for Comparison)",
+        party_options,
+        key="selected_party_choice",
+    )
+
+    prev_year_record = None
+    if sel_party != "-- New Client --" and not clients_df.empty:
+        m_pan = re.search(r"\(([A-Z0-9]{10})\)", sel_party)
+        if m_pan:
+            loaded_pan = m_pan.group(1)
+            sub_df = clients_df[clients_df["PAN"].astype(str).str.upper() == loaded_pan]
+            if not sub_df.empty:
+                prev_year_record = sub_df.iloc[-1].to_dict()
+                # Safe guard: do NOT overwrite newly auto-filled AI/JSON data
+                if (
+                    loaded_pan
+                    and not st.session_state.get("inp_pan")
+                    and not st.session_state.get("autofill_applied")
+                ):
+                    queue_autofill_to_session(
+                        {
+                            "inp_pan": loaded_pan,
+                            "inp_name": str(prev_year_record.get("Name", "")),
+                        }
+                    )
+                    st.rerun()
+
+    st.markdown("### Assessee Profile & Filing Metadata")
+    p_c1, p_c2, p_c3, p_c4 = st.columns(4)
+    p_c1.text_input("Assessee Name", key="inp_name")
+    p_c2.text_input("PAN", key="inp_pan")
+    p_c3.text_input("DOB (YYYY-MM-DD / DD/MM/YYYY)", key="inp_dob")
+    p_c4.selectbox("Assessment Year (AY)", ["2026-27", "2025-26", "2027-28"], key="inp_ay")
+
+    m_c1, m_c2, m_c3, m_c4 = st.columns(4)
+    itr_choices = [
+        "ITR-1 (Sahaj)",
+        "ITR-2",
+        "ITR-3",
+        "ITR-4 (Sugam)",
+        "ITR-5 (Firm/LLP)",
+        "ITR-6 (Company)",
+        "ITR-7 (Trust/Institution)",
+    ]
+    if st.session_state["inp_itr_form"] not in itr_choices:
+        st.session_state["inp_itr_form"] = "ITR-4 (Sugam)"
+    m_c1.selectbox("ITR Form", itr_choices, key="inp_itr_form")
+    m_c2.text_input("Filing Section (e.g. 139(1), 139(4))", key="inp_filing_sec")
+    m_c3.text_input("Acknowledgement No", key="inp_ack_no")
+    m_c4.text_input("Filing Date / Status", key="inp_filing_date")
+
+    b_c1, b_c2, b_c3 = st.columns(3)
+    b_c1.text_input("Mobile", key="inp_mobile")
+    b_c2.text_input("Email", key="inp_email")
+    b_c3.text_input("Bank Details (Name, A/C, IFSC)", key="inp_bank")
+    st.text_input("Address", key="inp_address")
+
+    st.markdown("### Income Heads, Deductions & Taxes Paid")
+    i_c1, i_c2, i_c3 = st.columns(3)
+    with i_c1:
+        st.number_input("Gross Salary (Rs.)", key="inp_salary", step=1000.0)
+        biz_modes = [
+            "No Business Income",
+            "44AD - Presumptive Business (6% / 8%)",
+            "Normal Business / P&L",
+        ]
+        if st.session_state["inp_biz_mode"] not in biz_modes:
+            st.session_state["inp_biz_mode"] = "44AD - Presumptive Business (6% / 8%)"
+        st.selectbox("Business Income Mode", biz_modes, key="inp_biz_mode")
+        st.number_input("Digital / Bank Turnover (Rs.)", key="inp_turn_dig", step=1000.0)
+        st.number_input("Cash Turnover (Rs.)", key="inp_turn_cash", step=1000.0)
+        st.number_input("Net Business Profit (Rs.)", key="inp_biz_profit", step=1000.0)
+
+    with i_c2:
+        st.number_input("STCG u/s 111A (20%) (Rs.)", key="inp_stcg", step=500.0)
+        st.number_input("LTCG u/s 112A (12.5% > 1.25L) (Rs.)", key="inp_ltcg", step=500.0)
+        st.number_input("Savings Bank Interest (Rs.)", key="inp_sav_int", step=100.0)
+        st.number_input("FD / Deposit Interest (Rs.)", key="inp_fd_int", step=100.0)
+        st.number_input("Dividend Income (Rs.)", key="inp_div", step=100.0)
+
+    with i_c3:
+        st.number_input("Deduction u/s 80C (Old Regime) (Rs.)", key="inp_80c", step=1000.0)
+        st.number_input("Deduction u/s 80D (Old Regime) (Rs.)", key="inp_80d", step=500.0)
+        st.number_input("TDS Paid (Rs.)", key="inp_tds", step=500.0)
+        st.number_input("Advance Tax Paid (Rs.)", key="inp_adv", step=500.0)
+        st.number_input("Self-Assessment Tax Paid (Rs.)", key="inp_sat", step=500.0)
+        st.number_input("Interest / Late Fee (234A/B/C/F) (Rs.)", key="inp_int_234", step=100.0)
+
+    # --- LIVE TAX COMPARISON ---
+    comp = compute_tax_comparison(
+        ay=st.session_state["inp_ay"],
+        gross_salary=st.session_state["inp_salary"],
+        biz_profit=st.session_state["inp_biz_profit"],
+        stcg_111a=st.session_state["inp_stcg"],
+        ltcg_112a=st.session_state["inp_ltcg"],
+        savings_int=st.session_state["inp_sav_int"],
+        fd_int=st.session_state["inp_fd_int"],
+        dividend=st.session_state["inp_div"],
+        ded_80c=st.session_state["inp_80c"],
+        ded_80d=st.session_state["inp_80d"],
+        tds_paid=st.session_state["inp_tds"],
+        adv_tax=st.session_state["inp_adv"],
+        sat_tax=st.session_state["inp_sat"],
+        int_234=st.session_state["inp_int_234"],
+    )
+    st.session_state["last_computation"] = comp
+
+    st.markdown("### Live Tax Comparison (New vs Old Regime)")
+    comp_df = pd.DataFrame(
+        [
+            {
+                "Particulars": "Total Taxable Income",
+                "New Regime (Rs.)": comp["new"]["total_income"],
+                "Old Regime (Rs.)": comp["old"]["total_income"],
+            },
+            {
+                "Particulars": "Total Deductions (incl. Std Ded)",
+                "New Regime (Rs.)": comp["new"]["deductions"],
+                "Old Regime (Rs.)": comp["old"]["deductions"],
+            },
+            {
+                "Particulars": "Slab Tax + Special Rate Tax",
+                "New Regime (Rs.)": comp["new"]["slab_tax"] + comp["new"]["special_tax"],
+                "Old Regime (Rs.)": comp["old"]["slab_tax"] + comp["old"]["special_tax"],
+            },
+            {
+                "Particulars": "Less: Rebate u/s 87A",
+                "New Regime (Rs.)": -comp["new"]["rebate_87a"],
+                "Old Regime (Rs.)": -comp["old"]["rebate_87a"],
+            },
+            {
+                "Particulars": "Surcharge + 4% Cess",
+                "New Regime (Rs.)": comp["new"]["surcharge"] + comp["new"]["cess"],
+                "Old Regime (Rs.)": comp["old"]["surcharge"] + comp["old"]["cess"],
+            },
+            {
+                "Particulars": "Gross Tax Liability (+ 234 Int/Fee)",
+                "New Regime (Rs.)": comp["new"]["gross_tax"],
+                "Old Regime (Rs.)": comp["old"]["gross_tax"],
+            },
+            {
+                "Particulars": "Less: Taxes Paid (TDS + Adv + SAT)",
+                "New Regime (Rs.)": -comp["taxes_paid"],
+                "Old Regime (Rs.)": -comp["taxes_paid"],
+            },
+            {
+                "Particulars": "Net Tax Payable / (-Refundable)",
+                "New Regime (Rs.)": comp["new"]["net_payable"],
+                "Old Regime (Rs.)": comp["old"]["net_payable"],
+            },
+        ]
+    )
+    st.dataframe(comp_df, use_container_width=True, hide_index=True)
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Recommended Regime", comp["best_regime"])
+    k2.metric("Total Taxable Income", f"Rs. {comp['best_total_income']:,.0f}")
+    k3.metric("Net Tax Payable / (-Refund)", f"Rs. {comp['best_net_payable']:,.2f}")
+
+    if prev_year_record:
+        prev_inc = float(prev_year_record.get("Total_Income") or 0.0)
+        chg_pct = ((comp["best_total_income"] - prev_inc) / prev_inc * 100.0) if prev_inc > 0 else 0.0
+        st.info(
+            f"Previous Record ({prev_year_record.get('AY', 'Prev')}): "
+            f"Total Income Rs. {prev_inc:,.0f} | Current Change: {chg_pct:+.1f}%"
         )
-        selected_client = st.selectbox("Select Client", sorted(clients_df["Client_Label"].unique()))
-        sub_df = clients_df[clients_df["Client_Label"] == selected_client].drop(columns=["Client_Label"])
-        st.dataframe(sub_df, use_container_width=True)
 
-# ==================== TAB 5: ITD PORTAL VIEW & JSON EXPORT ====================
-with tab_json:
-    st.subheader("ITD Portal Step-by-Step Filing Guide & Official JSON Export")
-    last_comp = st.session_state.get("last_computation")
-    if not last_comp:
-        st.info("Pehle Tab 2 mein client ka data bhar kar **Save to Sheet, Generate PDF & Prepare JSON** button dabayein.")
+    if st.button("Save to Sheet, Generate PDF & Prepare JSON", type="primary", use_container_width=True):
+        bs_liab = (
+            st.session_state["bs_capital"]
+            + st.session_state["bs_secured_loans"]
+            + st.session_state["bs_unsecured_loans"]
+            + st.session_state["bs_advances"]
+            + st.session_state["bs_sundry_creditors"]
+            + st.session_state["bs_other_liabilities"]
+        )
+        bs_assets = (
+            st.session_state["bs_fixed_assets"]
+            + st.session_state["bs_investments"]
+            + st.session_state["bs_inventories"]
+            + st.session_state["bs_sundry_debtors"]
+            + st.session_state["bs_bank_balance"]
+            + st.session_state["bs_cash_in_hand"]
+            + st.session_state["bs_loans_and_advances"]
+            + st.session_state["bs_other_assets"]
+        )
+        profile_snap = {
+            "name": st.session_state["inp_name"],
+            "pan": st.session_state["inp_pan"].upper().strip(),
+            "dob": st.session_state["inp_dob"],
+            "mobile": st.session_state["inp_mobile"],
+            "email": st.session_state["inp_email"],
+            "address": st.session_state["inp_address"],
+            "bank": st.session_state["inp_bank"],
+            "ay": st.session_state["inp_ay"],
+            "itr_form": st.session_state["inp_itr_form"],
+            "filing_sec": st.session_state["inp_filing_sec"],
+            "ack_no": st.session_state["inp_ack_no"],
+            "filing_date": st.session_state["inp_filing_date"],
+            "status": st.session_state["inp_status"],
+            "salary": st.session_state["inp_salary"],
+            "biz_mode": st.session_state["inp_biz_mode"],
+            "turn_dig": st.session_state["inp_turn_dig"],
+            "turn_cash": st.session_state["inp_turn_cash"],
+            "biz_profit": st.session_state["inp_biz_profit"],
+            "stcg": st.session_state["inp_stcg"],
+            "ltcg": st.session_state["inp_ltcg"],
+            "sav_int": st.session_state["inp_sav_int"],
+            "fd_int": st.session_state["inp_fd_int"],
+            "div": st.session_state["inp_div"],
+        }
+
+        doc_bytes, doc_ext = generate_computation_document(
+            profile_snap, comp, {"liabilities": bs_liab, "assets": bs_assets}
+        )
+        st.session_state["last_pdf_bytes"] = doc_bytes
+        st.session_state["last_pdf_ext"] = doc_ext
+
+        sheet_row = {
+            "PAN": profile_snap["pan"],
+            "Name": profile_snap["name"],
+            "AY": profile_snap["ay"],
+            "ITR_Form": profile_snap["itr_form"],
+            "Filing_Sec": profile_snap["filing_sec"],
+            "Ack_No": profile_snap["ack_no"],
+            "Filing_Date": profile_snap["filing_date"],
+            "Gross_Salary": profile_snap["salary"],
+            "Business_Turnover": profile_snap["turn_dig"] + profile_snap["turn_cash"],
+            "Business_Profit": profile_snap["biz_profit"],
+            "Capital_Gains": profile_snap["stcg"] + profile_snap["ltcg"],
+            "Other_Sources": profile_snap["sav_int"] + profile_snap["fd_int"] + profile_snap["div"],
+            "Deductions": comp["best_deductions"],
+            "Total_Income": comp["best_total_income"],
+            "Best_Regime": comp["best_regime"],
+            "Tax_Payable": comp["best_net_payable"],
+            "Interest_234ABC": st.session_state["inp_int_234"],
+            "Surcharge": comp["best_surcharge"],
+            "TDS_Paid": st.session_state["inp_tds"],
+            "Advance_Self_Tax": st.session_state["inp_adv"] + st.session_state["inp_sat"],
+            "Status": profile_snap["status"] or "Computed",
+        }
+        ok, msg = save_client_to_sheet(sheet_row)
+        if ok:
+            st.success(f"{msg} | Tab 5 mein Computation {doc_ext.upper()} & JSON download ke liye ready hai.")
+        else:
+            st.error(msg)
+
+
+# ------------------------------------------------------------------------------
+# TAB 3: BALANCE SHEET & P&L (AUTO-MAPPED FROM ITR JSON)
+# ------------------------------------------------------------------------------
+with tab3:
+    st.subheader("Balance Sheet Particulars (ITR-4 44AD / Business Auto-Mapped)")
+    bs_c1, bs_c2 = st.columns(2)
+    with bs_c1:
+        st.markdown("#### Capital & Liabilities")
+        st.number_input("Proprietor / Partner Capital", key="bs_capital", step=1000.0)
+        st.number_input("Secured Loans", key="bs_secured_loans", step=1000.0)
+        st.number_input("Unsecured Loans", key="bs_unsecured_loans", step=1000.0)
+        st.number_input("Advances", key="bs_advances", step=1000.0)
+        st.number_input("Sundry Creditors", key="bs_sundry_creditors", step=1000.0)
+        st.number_input("Other Current Liabilities", key="bs_other_liabilities", step=1000.0)
+        tot_liab = (
+            st.session_state["bs_capital"]
+            + st.session_state["bs_secured_loans"]
+            + st.session_state["bs_unsecured_loans"]
+            + st.session_state["bs_advances"]
+            + st.session_state["bs_sundry_creditors"]
+            + st.session_state["bs_other_liabilities"]
+        )
+        st.metric("Total Capital & Liabilities", f"Rs. {tot_liab:,.2f}")
+
+    with bs_c2:
+        st.markdown("#### Assets")
+        st.number_input("Fixed Assets", key="bs_fixed_assets", step=1000.0)
+        st.number_input("Investments", key="bs_investments", step=1000.0)
+        st.number_input("Inventories / Closing Stock", key="bs_inventories", step=1000.0)
+        st.number_input("Sundry Debtors", key="bs_sundry_debtors", step=1000.0)
+        st.number_input("Balance with Banks", key="bs_bank_balance", step=1000.0)
+        st.number_input("Cash in Hand", key="bs_cash_in_hand", step=1000.0)
+        st.number_input("Loans & Advances", key="bs_loans_and_advances", step=1000.0)
+        st.number_input("Other Assets", key="bs_other_assets", step=1000.0)
+        tot_assets = (
+            st.session_state["bs_fixed_assets"]
+            + st.session_state["bs_investments"]
+            + st.session_state["bs_inventories"]
+            + st.session_state["bs_sundry_debtors"]
+            + st.session_state["bs_bank_balance"]
+            + st.session_state["bs_cash_in_hand"]
+            + st.session_state["bs_loans_and_advances"]
+            + st.session_state["bs_other_assets"]
+        )
+        st.metric("Total Assets", f"Rs. {tot_assets:,.2f}")
+
+    diff_bs = round(tot_liab - tot_assets, 2)
+    if abs(diff_bs) < 1.0:
+        st.success("Balance Sheet tallied (Difference: Rs. 0.00).")
     else:
-        c_form = last_comp["itr_form"]
-        c_prof = last_comp["profile"]
-        c_data = last_comp["data"]
-        c_res = last_comp["sel_res"]
-        c_fy = last_comp["fy_sel"]
+        st.warning(f"Balance Sheet Difference (Liabilities - Assets): Rs. {diff_bs:,.2f}")
 
-        st.success(f"Ready for: **{c_prof['name'].upper()} ({c_prof['pan']})** | Form: **{c_form}** | FY: **{c_fy}**")
-        json_str = generate_itr_json(c_form, c_prof, c_data, c_res)
-        dl1, dl2 = st.columns(2)
-        dl1.download_button(
-            label=f"Download {c_form} Official JSON (AY 2026-27)",
-            data=json_str.encode("utf-8"),
-            file_name=f"{c_prof['pan']}_{c_form.split()[0]}_AY2026-27.json",
-            mime="application/json",
+
+# ------------------------------------------------------------------------------
+# TAB 4: MULTI-YEAR HISTORY (ITR_Clients ARCHIVE)
+# ------------------------------------------------------------------------------
+with tab4:
+    st.subheader("Multi-Year Client History (ITR_Clients)")
+    hist_df, hist_err = load_clients_df()
+    if hist_err:
+        st.caption(f"Note: {hist_err}")
+    if hist_df.empty:
+        st.info("Abhi koi saved record nahi hai. Tab 1 mein JSON upload karein ya Tab 2 se save karein.")
+    else:
+        pan_filter = st.text_input("Filter by PAN or Name", key="hist_search_pan").strip().upper()
+        view_df = hist_df.copy()
+        if pan_filter:
+            mask = view_df["PAN"].astype(str).str.upper().str.contains(pan_filter, na=False) | view_df[
+                "Name"
+            ].astype(str).str.upper().str.contains(pan_filter, na=False)
+            view_df = view_df[mask]
+        st.dataframe(view_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download History CSV",
+            data=view_df.to_csv(index=False).encode("utf-8"),
+            file_name="ITR_Clients_History.csv",
+            mime="text/csv",
+        )
+
+
+# ------------------------------------------------------------------------------
+# TAB 5: DOWNLOAD COMPUTATION PDF & JSON BACKUP
+# ------------------------------------------------------------------------------
+with tab5:
+    st.subheader("Download Computation & Client Backup JSON")
+    pan_tag = st.session_state["inp_pan"].upper().strip() or "CLIENT"
+    ay_tag = st.session_state["inp_ay"].replace("-", "_")
+
+    if st.session_state.get("last_pdf_bytes"):
+        ext_type = st.session_state.get("last_pdf_ext", "pdf")
+        mime_type = "application/pdf" if ext_type == "pdf" else "text/html"
+        st.download_button(
+            f"Download Computation ({ext_type.upper()})",
+            data=st.session_state["last_pdf_bytes"],
+            file_name=f"Computation_{pan_tag}_AY_{ay_tag}.{ext_type}",
+            mime=mime_type,
             type="primary",
-            use_container_width=True
         )
-        if "last_pdf_bytes" in st.session_state:
-            dl2.download_button(
-                label="Download CompuTax PDF (Cross-Check)",
-                data=st.session_state["last_pdf_bytes"],
-                file_name=st.session_state["last_pdf_name"],
-                mime="application/pdf",
-                use_container_width=True
-            )
-
-        st.markdown("### ITD Portal Schedule-by-Schedule Filing View")
-        steps = get_portal_mirror_steps(c_form, c_prof, c_data, c_res)
-        for sec_title, rows in steps:
-            with st.expander(sec_title, expanded=True):
-                st.table(pd.DataFrame(rows, columns=["Portal Field / Schedule", "Value to Enter"]))
-
-        with st.expander("Preview Generated JSON Code", expanded=False):
-            st.code(json_str, language="json")
-
-# ==================== TAB 6: ITR RECOMMENDER ====================
-with tab_rec:
-    st.subheader("Apni Income ke hisab se Sahi ITR Form Jaanein")
-    c1, c2 = st.columns(2)
-    with c1:
-        has_biz = st.checkbox("Business ya Profession se income hai?")
-        is_presumptive = st.checkbox("Presumptive Tax (44AD / 44ADA / 44AE) opt karna hai?", disabled=not has_biz)
-        has_cg = st.checkbox("Share Market / Mutual Fund / Property (Capital Gains) hai?")
-    with c2:
-        multi_hp = st.checkbox("2 se zyada Ghar (House Property) hain?")
-        above_50l = st.checkbox("Total Income Rs. 50 Lakh se zyada hai?")
-        is_dir = st.checkbox("Kisi Company mein Director hain ya Unlisted Shares hain?")
-
-    if has_biz and not is_presumptive:
-        rec_itr = "ITR-3"
-        reason = "Regular Business/Profession (Books of Accounts / F&O / Intraday / Audit) ke liye ITR-3 applicable hai."
-    elif has_biz and is_presumptive and not has_cg and not multi_hp and not above_50l and not is_dir:
-        rec_itr = "ITR-4 (Sugam)"
-        reason = "Presumptive Business (44AD / 44ADA / 44AE) aur 50 Lakh tak total income ke liye ITR-4 sahi hai."
-    elif has_biz:
-        rec_itr = "ITR-3"
-        reason = "Business income ke saath Capital Gains / >50 Lakh income hone par ITR-3 lagega."
-    elif has_cg or multi_hp or above_50l or is_dir:
-        rec_itr = "ITR-2"
-        reason = "Capital Gains, Director ya 50 Lakh se zyada income (bina business) ke liye ITR-2 lagega."
     else:
-        rec_itr = "ITR-1 (Sahaj)"
-        reason = "Salary, House Property aur Other Sources (50 Lakh tak) ke liye sabse simple form ITR-1 hai."
+        st.info("Tab 2 mein 'Save to Sheet, Generate PDF & Prepare JSON' dabayein taaki Computation file ban sake.")
 
-    st.session_state["recommended_itr"] = rec_itr
-    st.info(f"**Recommended ITR Form: {rec_itr}**\n\n{reason}")
+    backup_payload = {
+        "profile": {k: st.session_state[k] for k in DEFAULT_INPUTS if k.startswith("inp_")},
+        "balance_sheet": {k: st.session_state[k] for k in DEFAULT_INPUTS if k.startswith("bs_")},
+        "computation": st.session_state.get("last_computation"),
+    }
+    st.download_button(
+        "Download Complete Client Backup JSON",
+        data=json.dumps(backup_payload, indent=2).encode("utf-8"),
+        file_name=f"TaxOne_{pan_tag}_AY_{ay_tag}.json",
+        mime="application/json",
+    )
