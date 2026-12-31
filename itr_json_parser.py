@@ -130,14 +130,32 @@ def _extract_bank(data):
     bank_list = _find_first_key(data, ["AddtnlBankDetails"])
     if isinstance(bank_list, list) and bank_list:
         b = bank_list[0] if isinstance(bank_list[0], dict) else {}
-        parts = [b.get("BankName"), b.get("BankAccountNo"), b.get("IFSCCode")]
-        cleaned = [str(p).strip() for p in parts if p not in (None, "")]
-        if cleaned:
-            return ", ".join(cleaned)
+        bname = str(b.get("BankName") or "").strip()
+        acc = str(b.get("BankAccountNo") or "").strip()
+        ifsc = str(b.get("IFSCCode") or "").strip()
+        btype = str(b.get("AccountType") or "").strip()
+        ref_flag = str(b.get("UseForRefund") or "").lower()
+        parts = [p for p in (bname, f"A/C NO: {acc}" if acc else "", f"Type: {btype}" if btype else "", f"IFSC: {ifsc}" if ifsc else "") if p]
+        if ref_flag in ("true", "y", "yes"):
+            parts.append("Nominated for Refund: Yes")
+        if parts:
+            return ", ".join(parts)
     bname = str(_find_first_key(data, ["BankName"]) or "").strip()
     acc = str(_find_first_key(data, ["BankAccountNo"]) or "").strip()
     ifsc = str(_find_first_key(data, ["IFSCCode"]) or "").strip()
     return ", ".join(p for p in (bname, acc, ifsc) if p)
+
+
+def _extract_business_meta(data):
+    nat_list = _find_first_key(data, ["NatOfBus44AD", "NatOfBus44ADA", "NatureOfBusiness"])
+    if isinstance(nat_list, list) and nat_list:
+        item = nat_list[0] if isinstance(nat_list[0], dict) else {}
+        tname = str(item.get("NameOfBusiness") or item.get("TradeName1") or "").strip()
+        bcode = str(item.get("CodeAD") or item.get("Code") or "").strip()
+        if tname and bcode:
+            return f"{tname} (Code: {bcode})"
+        return tname or bcode
+    return str(_find_first_key(data, ["NameOfBusiness", "TradeName1"]) or "").strip()
 
 
 def parse_uploaded_json_for_autofill(raw_text):
@@ -177,8 +195,12 @@ def parse_uploaded_json_for_autofill(raw_text):
             "meta": {
                 "pan": pan,
                 "name": str(prof.get("name", "")).strip(),
+                "father_name": str(prof.get("father_name", "")).strip(),
+                "trade_name": str(prof.get("trade_name", "")).strip(),
+                "gstin": str(prof.get("gstin", "")).strip(),
                 "ack_no": str(data.get("ack_no", "")).strip(),
                 "filing_date": str(data.get("filing_date", "")).strip(),
+                "filing_due_date": str(data.get("filing_due_date", "")).strip(),
                 "filing_section": str(data.get("filing_section", "")).strip(),
                 "assessment_year": _format_ay(data.get("assessment_year", "")),
                 "total_income": total_inc,
@@ -187,13 +209,17 @@ def parse_uploaded_json_for_autofill(raw_text):
             "balance_sheet": {},
             "session_fields": {
                 "inp_name": str(prof.get("name", "")).strip(),
+                "inp_father_name": str(prof.get("father_name", "")).strip(),
                 "inp_pan": pan,
                 "inp_dob": str(prof.get("dob", "")).strip(),
                 "inp_mobile": str(prof.get("mobile", "")).strip(),
                 "inp_email": str(prof.get("email", "")).strip(),
                 "inp_address": str(prof.get("address", "")).strip(),
                 "inp_bank": str(prof.get("bank_details", "")).strip(),
+                "inp_trade_name": str(prof.get("trade_name", "")).strip(),
+                "inp_gstin": str(prof.get("gstin", "")).strip(),
                 "inp_salary": _num(inc.get("gross_salary")),
+                "inp_hp_income": _num(inc.get("house_property")),
                 "inp_turn_dig": turn_dig,
                 "inp_turn_cash": 0.0,
                 "inp_biz_profit": round(turn_dig * 0.06) if turn_dig > 0 else 0.0,
@@ -208,6 +234,7 @@ def parse_uploaded_json_for_autofill(raw_text):
                 "inp_tds": _num(tax.get("tds_paid")),
                 "inp_adv": _num(tax.get("advance_tax")),
                 "inp_sat": _num(tax.get("self_asst_tax")),
+                "inp_int_234": 0.0,
             },
         }
 
@@ -220,6 +247,10 @@ def parse_uploaded_json_for_autofill(raw_text):
     if not full_name:
         full_name = str(_find_first_key(data, ["AssesseeVerName"]) or "").strip()
 
+    father_name = str(_find_first_key(data, ["FatherName"]) or "").strip()
+    trade_name = _extract_business_meta(data)
+    gstin = str(_find_first_key(data, ["GSTINNo", "GSTIN"]) or "").upper().strip()
+
     dob = str(_find_first_key(data, ["DOB", "DateOfBirth", "OrgFoundDate"]) or "").strip()
     mobile = str(_find_first_key(data, ["MobileNo", "MobileNoSec"]) or "").strip()
     email = str(_find_first_key(data, ["EmailAddress"]) or "").strip()
@@ -227,6 +258,7 @@ def parse_uploaded_json_for_autofill(raw_text):
     bank_str = _extract_bank(data)
 
     salary = _num(_find_first_key(data, ["GrossSalary", "Salary", "IncomeFromSal", "AllSalaries"]))
+    hp_income = _num(_find_first_key(data, ["TotalIncomeChargeableUnHP", "IncomeFromHP"]))
     turn_dig = _num(
         _find_first_key(
             data,
@@ -272,11 +304,24 @@ def parse_uploaded_json_for_autofill(raw_text):
         adv_tax = _num(_find_first_key(data, ["AdvanceTax"]))
         sat_tax = _num(_find_first_key(data, ["SelfAssessmentTax"]))
 
+    int_block = _find_first_key(data, ["IntrstPay"]) or {}
+    int_234 = 0.0
+    if isinstance(int_block, dict):
+        int_234 = (
+            _num(int_block.get("IntrstPayUs234A"))
+            + _num(int_block.get("IntrstPayUs234B"))
+            + _num(int_block.get("IntrstPayUs234C"))
+            + _num(int_block.get("LateFilingFee234F"))
+        )
+
     total_income = _num(_find_first_key(data, ["TotalIncome", "AggregateIncome"]))
     ack_no = str(_find_first_key(data, ["AckNo", "AcknowledgementNumber", "ReceiptNo"]) or "").strip()
     filing_date = str(_find_first_key(data, ["FilingDate", "JSONCreationDate", "CreationDate"]) or "").strip()
+    filing_due_date = str(_find_first_key(data, ["ItrFilingDueDate"]) or "").strip()
     filing_sec = _map_filing_section(_find_first_key(data, ["ReturnFileSec", "FilingSection"]))
     ay = _format_ay(_find_first_key(data, ["AssessmentYear", "AY"]))
+
+    filing_status_label = "Belated" if "139(4)" in filing_sec else ("Revised" if "139(5)" in filing_sec else "Original")
 
     fin_part = _find_first_key(data, ["FinanclPartclrOfBusiness"]) or {}
     balance_sheet = {}
@@ -316,23 +361,31 @@ def parse_uploaded_json_for_autofill(raw_text):
         "meta": {
             "pan": pan,
             "name": full_name,
+            "father_name": father_name,
+            "trade_name": trade_name,
+            "gstin": gstin,
             "ack_no": ack_no,
             "filing_date": filing_date,
+            "filing_due_date": filing_due_date,
             "filing_section": filing_sec,
             "assessment_year": ay,
             "total_income": total_income,
-            "status": "Portal JSON Imported",
+            "status": filing_status_label,
         },
         "balance_sheet": balance_sheet,
         "session_fields": {
             "inp_name": full_name,
+            "inp_father_name": father_name,
             "inp_pan": pan,
             "inp_dob": dob,
             "inp_mobile": mobile,
             "inp_email": email,
             "inp_address": addr,
             "inp_bank": bank_str,
+            "inp_trade_name": trade_name,
+            "inp_gstin": gstin,
             "inp_salary": salary,
+            "inp_hp_income": hp_income,
             "inp_turn_dig": turn_dig,
             "inp_turn_cash": turn_cash,
             "inp_biz_profit": biz_profit,
@@ -347,6 +400,7 @@ def parse_uploaded_json_for_autofill(raw_text):
             "inp_tds": tds_val,
             "inp_adv": adv_tax,
             "inp_sat": sat_tax,
+            "inp_int_234": int_234,
         },
     }
 
