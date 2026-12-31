@@ -116,13 +116,10 @@ def _base_chap_via(data, res_sel, is_itr1=False):
             ded_dict["Section80EEA"] = 0
             ded_dict["Section80EEB"] = 0
     else:
-        ded_c = min(150000, c80)
-        ded_d = min(100000, d80)
-        ded_tta = min(10000, tta80)
         ded_dict = dict(usr_dict)
-        ded_dict["Section80C"] = ded_c
-        ded_dict["Section80D"] = ded_d
-        ded_dict["Section80TTA"] = ded_tta
+        ded_dict["Section80C"] = min(150000, c80)
+        ded_dict["Section80D"] = min(100000, d80)
+        ded_dict["Section80TTA"] = min(10000, tta80)
         ded_dict["TotalChapVIADeductions"] = int(round(res_sel["allowable_ded"]))
         if is_itr1:
             ded_dict["Section80EEA"] = 0
@@ -157,6 +154,7 @@ def generate_itr_json(itr_form, profile, data, res_sel):
     dob = _fmt_date(profile.get("dob", ""))
     addr = _base_address(profile)
     bank_dtl = _parse_bank(profile.get("bank_details", ""))
+    bs = data.get("bs_pl", {}) or {}
 
     tds = int(round(res_sel["tds_paid"]))
     adv = int(round(res_sel["advance_tax"]))
@@ -166,6 +164,13 @@ def generate_itr_json(itr_form, profile, data, res_sel):
     tot_tax_int = int(round(res_sel["total_tax_liability"])) + tot_int
     bal_payable = max(0, int(round(res_sel["net_payable_rounded"])))
     refund_due = max(0, int(round(-res_sel["net_payable_rounded"])))
+
+    intrst_block = {
+        "IntrstPayUs234A": int(round(res_sel.get("int_234a", 0))),
+        "IntrstPayUs234B": int(round(res_sel.get("int_234b", 0))),
+        "IntrstPayUs234C": int(round(res_sel.get("int_234c", 0))),
+        "LateFilingFee234F": int(round(res_sel.get("fee_234f", 0)))
+    }
 
     ver_block = {
         "Declaration": {
@@ -210,11 +215,8 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                         "FormVer": "Ver1.0"
                     },
                     "PersonalInfo": {
-                        "AssesseeName": assessee_name,
-                        "PAN": pan,
-                        "Address": addr,
-                        "SecondaryAdd": "N",
-                        "DOB": dob,
+                        "AssesseeName": assessee_name, "PAN": pan, "Address": addr,
+                        "SecondaryAdd": "N", "DOB": dob,
                         "EmployerCategory": "OTH" if res_sel["gross_salary"] > 0 else "NA"
                     },
                     "FilingStatus": {
@@ -233,12 +235,7 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                         "Section89": 0,
                         "NetTaxLiability": int(round(res_sel["total_tax_liability"])),
                         "TotalIntrstPay": tot_int,
-                        "IntrstPay": {
-                            "IntrstPayUs234A": int(round(res_sel["int_234a"])),
-                            "IntrstPayUs234B": int(round(res_sel["int_234b"])),
-                            "IntrstPayUs234C": int(round(res_sel["int_234c"])),
-                            "LateFilingFee234F": 0
-                        },
+                        "IntrstPay": intrst_block,
                         "TotTaxPlusIntrstPay": tot_tax_int
                     },
                     "TaxPaid": {
@@ -300,6 +297,24 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                 "PersumptiveInc44AD6Per": p6,
                 "PersumptiveInc44AD8Per": p8,
                 "TotPersumptiveInc44AD": bp_inc
+            },
+            "FinanclPartclrOfBusiness": {
+                "PartnerMemberOwnCapital": int(round(clean_num(bs.get("capital", 0)))),
+                "SecuredLoans": int(round(clean_num(bs.get("secured_loans", 0)))),
+                "UnSecuredLoans": int(round(clean_num(bs.get("unsecured_loans", 0)))),
+                "Advances": 0,
+                "SundryCreditors": int(round(clean_num(bs.get("creditors", 0)))),
+                "OthrCurrLiab": int(round(clean_num(bs.get("other_liab", 0)))),
+                "TotCapLiabilities": int(round(clean_num(bs.get("tot_liab", 0)))),
+                "FixedAssets": int(round(clean_num(bs.get("fixed_assets", 0)))),
+                "Investments": int(round(clean_num(bs.get("investments", 0)))),
+                "Inventories": int(round(clean_num(bs.get("closing_stock", 0)))),
+                "SundryDebtors": int(round(clean_num(bs.get("debtors", 0)))),
+                "BalWithBanks": int(round(clean_num(bs.get("bank_bal", 0)))),
+                "CashInHand": int(round(clean_num(bs.get("cash_in_hand", 0)))),
+                "LoansAndAdvances": 0,
+                "OtherAssets": int(round(clean_num(bs.get("other_assets", 0)))),
+                "TotalAssets": int(round(clean_num(bs.get("tot_assets", 0))))
             }
         }
         if str(profile.get("gstin", "")).strip():
@@ -321,12 +336,8 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                         "FormVer": "Ver1.0"
                     },
                     "PersonalInfo": {
-                        "AssesseeName": assessee_name,
-                        "PAN": pan,
-                        "Address": addr,
-                        "SecondaryAdd": "N",
-                        "DOB": dob,
-                        "EmployerCategory": "NA",
+                        "AssesseeName": assessee_name, "PAN": pan, "Address": addr,
+                        "SecondaryAdd": "N", "DOB": dob, "EmployerCategory": "NA",
                         "Status": "I" if profile.get("status", "Individual") == "Individual" else "H"
                     },
                     "FilingStatus": {
@@ -343,12 +354,7 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                         "EducationCess": int(round(res_sel["cess"])),
                         "GrossTaxLiability": int(round(res_sel["total_tax_liability"])),
                         "NetTaxLiability": int(round(res_sel["total_tax_liability"])),
-                        "IntrstPay": {
-                            "IntrstPayUs234A": int(round(res_sel["int_234a"])),
-                            "IntrstPayUs234B": int(round(res_sel["int_234b"])),
-                            "IntrstPayUs234C": int(round(res_sel["int_234c"])),
-                            "LateFilingFee234F": 0
-                        },
+                        "IntrstPay": intrst_block,
                         "TotTaxPlusIntrstPay": tot_tax_int
                     },
                     "TaxPaid": {
@@ -369,7 +375,7 @@ def generate_itr_json(itr_form, profile, data, res_sel):
         }
         return json.dumps(payload, indent=2)
 
-    # -------------------- ITR-2 / ITR-3 (AY 2026-27 Core Skeleton) --------------------
+    # -------------------- ITR-2 / ITR-3 (AY 2026-27) --------------------
     form_key = "ITR3" if "ITR-3" in itr_form else "ITR2"
     ver_block["Date"] = datetime.now().strftime("%Y-%m-%d")
     part_b_ti = {
@@ -405,6 +411,35 @@ def generate_itr_json(itr_form, profile, data, res_sel):
         "AggregateIncome": int(round(res_sel["normal_income"])),
         "DeemedIncomeUs115JC": 0
     }
+
+    root_obj = {
+        "CreationInfo": _base_creation_info(),
+        f"Form_{form_key}": {
+            "FormName": "ITR-3" if form_key == "ITR3" else "ITR-2",
+            "Description": "AY 2026-27 Return",
+            "AssessmentYear": "2026",
+            "SchemaVer": "Ver1.0",
+            "FormVer": "Ver1.0"
+        },
+        "PartA_GEN1": {
+            "PersonalInfo": {
+                "AssesseeName": assessee_name, "PAN": pan, "Address": addr,
+                "SecondaryAdd": "N", "DOB": dob,
+                "Status": "I" if profile.get("status", "Individual") == "Individual" else "H"
+            },
+            "FilingStatus": {
+                "ReturnFileSec": 11,
+                "SeventhProvisio139": "N",
+                "ResidentialStatus": "RES",
+                "HeldUnlistedEqShrPrYrFlg": "N",
+                "FiiFpiFlag": "N",
+                "ItrFilingDueDate": "2026-08-31" if form_key == "ITR3" else "2026-07-31"
+            }
+        },
+        "PartB-TI": part_b_ti,
+        "Verification": ver_block
+    }
+
     if form_key == "ITR3":
         part_b_ti["ProfBusGain"] = {
             "ProfGainNoSpecBus": int(round(res_sel["business_profit"])),
@@ -417,44 +452,42 @@ def generate_itr_json(itr_form, profile, data, res_sel):
             "TotDeductUndSchVIA": int(round(res_sel["allowable_ded"]))
         }
         part_b_ti["DeductionsUnder10Aor10AA"] = 0
+
+        # ITR-3 Balance Sheet & Trading/P&L Summary
+        root_obj["PARTA_BS_Summary"] = {
+            "ProprietorCapital": int(round(clean_num(bs.get("capital", 0)))),
+            "SecuredLoans": int(round(clean_num(bs.get("secured_loans", 0)))),
+            "UnsecuredLoans": int(round(clean_num(bs.get("unsecured_loans", 0)))),
+            "SundryCreditors": int(round(clean_num(bs.get("creditors", 0)))),
+            "OtherLiabilities": int(round(clean_num(bs.get("other_liab", 0)))),
+            "TotalSourcesOfFunds": int(round(clean_num(bs.get("tot_liab", 0)))),
+            "FixedAssets": int(round(clean_num(bs.get("fixed_assets", 0)))),
+            "Investments": int(round(clean_num(bs.get("investments", 0)))),
+            "ClosingStock": int(round(clean_num(bs.get("closing_stock", 0)))),
+            "SundryDebtors": int(round(clean_num(bs.get("debtors", 0)))),
+            "CashInHand": int(round(clean_num(bs.get("cash_in_hand", 0)))),
+            "BankBalance": int(round(clean_num(bs.get("bank_bal", 0)))),
+            "OtherAssets": int(round(clean_num(bs.get("other_assets", 0)))),
+            "TotalApplicationOfFunds": int(round(clean_num(bs.get("tot_assets", 0))))
+        }
+        root_obj["Trading_PL_Summary"] = {
+            "Sales": int(round(clean_num(bs.get("sales", 0)))),
+            "OpeningStock": int(round(clean_num(bs.get("opening_stock", 0)))),
+            "Purchases": int(round(clean_num(bs.get("purchases", 0)))),
+            "DirectExpenses": int(round(clean_num(bs.get("direct_exp", 0)))),
+            "ClosingStock": int(round(clean_num(bs.get("closing_stock", 0)))),
+            "GrossProfit": int(round(clean_num(bs.get("gross_profit", 0)))),
+            "IndirectExpenses": int(round(clean_num(bs.get("indirect_exp", 0)))),
+            "Depreciation": int(round(clean_num(bs.get("depreciation", 0)))),
+            "NetProfit": int(round(clean_num(bs.get("net_profit", 0))))
+        }
     else:
         part_b_ti["DeductionsUnderScheduleVIA"] = int(round(res_sel["allowable_ded"]))
         part_b_ti["IncChargeableTaxSplRates"] = int(round(res_sel["stcg"] + res_sel["ltcg"]))
         part_b_ti["NetAgricultureIncomeOrOtherIncomeForRate"] = 0
         part_b_ti["LossesOfCurrentYearCarriedFwd"] = 0
 
-    payload = {
-        "ITR": {
-            form_key: {
-                "CreationInfo": _base_creation_info(),
-                f"Form_{form_key}": {
-                    "FormName": "ITR-3" if form_key == "ITR3" else "ITR-2",
-                    "Description": "AY 2026-27 Return",
-                    "AssessmentYear": "2026",
-                    "SchemaVer": "Ver1.0",
-                    "FormVer": "Ver1.0"
-                },
-                "PartA_GEN1": {
-                    "PersonalInfo": {
-                        "AssesseeName": assessee_name, "PAN": pan, "Address": addr,
-                        "SecondaryAdd": "N", "DOB": dob,
-                        "Status": "I" if profile.get("status", "Individual") == "Individual" else "H"
-                    },
-                    "FilingStatus": {
-                        "ReturnFileSec": 11,
-                        "SeventhProvisio139": "N",
-                        "ResidentialStatus": "RES",
-                        "HeldUnlistedEqShrPrYrFlg": "N",
-                        "FiiFpiFlag": "N",
-                        "ItrFilingDueDate": "2026-08-31" if form_key == "ITR3" else "2026-07-31"
-                    }
-                },
-                "PartB-TI": part_b_ti,
-                "Verification": ver_block
-            }
-        }
-    }
-    return json.dumps(payload, indent=2)
+    return json.dumps({"ITR": {form_key: root_obj}}, indent=2)
 
 
 def get_portal_mirror_steps(itr_form, profile, data, res_sel):
@@ -463,7 +496,7 @@ def get_portal_mirror_steps(itr_form, profile, data, res_sel):
     steps.append(("1. Personal Information & Filing Status", [
         ("Assessee Name / PAN", f"{profile.get('name', '').upper()} / {profile.get('pan', '').upper()}"),
         ("Filing Section", "139(1) - On or before due date"),
-        ("Tax Regime (Sec 115BAC)", f"{res_sel['regime']} Tax Regime (Opt Out = {'Yes' if res_sel['regime'] == 'Old' else 'No'})"),
+        ("Tax Regime (Sec 115BAC)", f"{res_sel['regime']} Tax Regime (Age: {res_sel.get('age', 35)} yrs)"),
         ("Form Applicable", itr_form)
     ]))
 
@@ -485,16 +518,21 @@ def get_portal_mirror_steps(itr_form, profile, data, res_sel):
     inc_rows.append(("Gross Total Income (GTI)", f"Rs. {fmt_inr(res_sel['gti'])}"))
     steps.append(("2. Gross Total Income (Schedules S, HP, BP, CG, OS)", inc_rows))
 
-    steps.append(("3. Total Deductions (Chapter VI-A)", [
-        ("Section 80C / 80D / 80TTA (Claimed)", f"Rs. {fmt_inr(data.get('ded_80c', 0))} / Rs. {fmt_inr(data.get('ded_80d', 0))} / Rs. {fmt_inr(data.get('ded_80tta', 0))}"),
-        ("Allowable Deduction in Selected Regime", f"Rs. {fmt_inr(res_sel['allowable_ded'])}"),
-        ("Total Taxable Income (Round off u/s 288A)", f"Rs. {fmt_inr(res_sel['total_income_rounded'])}")
-    ]))
+    bs = data.get("bs_pl", {}) or {}
+    if clean_num(bs.get("tot_assets")) > 0 or clean_num(bs.get("sales")) > 0:
+        steps.append(("3. Balance Sheet / Financial Particulars (ITR-3 Part A-BS / ITR-4 E20)", [
+            ("Capital / Secured Loans / Unsecured Loans", f"Rs. {fmt_inr(bs.get('capital', 0))} / Rs. {fmt_inr(bs.get('secured_loans', 0))} / Rs. {fmt_inr(bs.get('unsecured_loans', 0))}"),
+            ("Sundry Creditors / Other Liabilities", f"Rs. {fmt_inr(bs.get('creditors', 0))} / Rs. {fmt_inr(bs.get('other_liab', 0))}"),
+            ("Fixed Assets / Investments / Closing Stock", f"Rs. {fmt_inr(bs.get('fixed_assets', 0))} / Rs. {fmt_inr(bs.get('investments', 0))} / Rs. {fmt_inr(bs.get('closing_stock', 0))}"),
+            ("Sundry Debtors / Cash in Hand / Bank Balance", f"Rs. {fmt_inr(bs.get('debtors', 0))} / Rs. {fmt_inr(bs.get('cash_in_hand', 0))} / Rs. {fmt_inr(bs.get('bank_bal', 0))}"),
+            ("Total Liabilities vs Total Assets", f"Rs. {fmt_inr(bs.get('tot_liab', 0))} vs Rs. {fmt_inr(bs.get('tot_assets', 0))}")
+        ]))
 
-    steps.append(("4. Tax Computation & Taxes Paid (Part B-TTI)", [
-        ("Normal Tax + Special CG Tax - Rebate 87A", f"Rs. {fmt_inr(res_sel['normal_tax'])} + Rs. {fmt_inr(res_sel['cg_tax'])} - Rs. {fmt_inr(res_sel['rebate'])}"),
-        ("Health & Education Cess @ 4%", f"Rs. {fmt_inr(res_sel['cess'])}"),
-        ("Total Tax Liability", f"Rs. {fmt_inr(res_sel['total_tax_liability'])}"),
+    steps.append(("4. Deductions & Tax Computation (Part B-TTI)", [
+        ("Allowable Chapter VI-A Deduction", f"Rs. {fmt_inr(res_sel['allowable_ded'])}"),
+        ("Total Taxable Income (u/s 288A)", f"Rs. {fmt_inr(res_sel['total_income_rounded'])}"),
+        ("Normal Tax + CG Tax - Rebate 87A + Surcharge + Cess", f"Rs. {fmt_inr(res_sel['total_tax_liability'])}"),
+        ("Auto Interest & Fee (234A / 234B / 234C / 234F)", f"Rs. {fmt_inr(res_sel['int_234a'])} / Rs. {fmt_inr(res_sel['int_234b'])} / Rs. {fmt_inr(res_sel['int_234c'])} / Rs. {fmt_inr(res_sel['fee_234f'])}"),
         ("Taxes Paid (TDS + Advance + Self Asst.)", f"Rs. {fmt_inr(res_sel['tds_paid'] + res_sel['advance_tax'] + res_sel['self_asst_tax'])}"),
         ("Net Payable / (Refund) u/s 288B", f"Rs. {fmt_inr(res_sel['net_payable_rounded'])}")
     ]))
