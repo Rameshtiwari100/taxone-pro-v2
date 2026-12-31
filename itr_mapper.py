@@ -142,7 +142,7 @@ def _other_sources_list(data):
 
 
 def generate_itr_json(itr_form, profile, data, res_sel):
-    """Generates AY 2026-27 ITD-schema-compliant JSON for ITR-1, ITR-2, ITR-3, ITR-4."""
+    """Generates AY 2026-27 ITD-schema-compliant JSON for ITR-1, ITR-2, ITR-3, ITR-4 (incl. 44AD, 44ADA, 44AE)."""
     fn, mn, sn = _split_name(profile.get("name", ""))
     assessee_name = {"SurNameOrOrgName": sn}
     if fn:
@@ -255,16 +255,13 @@ def generate_itr_json(itr_form, profile, data, res_sel):
         }
         return json.dumps(payload, indent=2)
 
-    # -------------------- ITR-4 (AY 2026-27) --------------------
+    # -------------------- ITR-4 (AY 2026-27: 44AD / 44ADA / 44AE) --------------------
     if "ITR-4" in itr_form:
         usr_via, ded_via = _base_chap_via(data, res_sel, is_itr1=False)
         os_items = _other_sources_list(data)
-        t_dig = int(round(clean_num(data.get("turn_digital", 0))))
-        t_cash = int(round(clean_num(data.get("turn_cash", 0))))
-        t_tot = t_dig + t_cash
         bp_inc = int(round(res_sel["business_profit"]))
-        p6 = int(round(t_dig * 0.06))
-        p8 = max(0, bp_inc - p6)
+        biz_type = data.get("biz_type", "44AD")
+        biz_name = str(profile.get("trade_name", "") or "BUSINESS").upper()[:70]
 
         inc_ded = {
             "IncomeFromBusinessProf": bp_inc,
@@ -284,12 +281,72 @@ def generate_itr_json(itr_form, profile, data, res_sel):
         if os_items:
             inc_ded["OthersInc"] = {"OthersIncDtlsOthSrc": os_items}
 
-        sched_bp = {
-            "NatOfBus44AD": [{
-                "NameOfBusiness": str(profile.get("trade_name", "") or "BUSINESS").upper()[:70],
+        sched_bp = {}
+        gst_turnover = 0
+
+        if biz_type == "44ADA":
+            ada_dig = int(round(clean_num(data.get("ada_digital", 0))))
+            ada_cash = int(round(clean_num(data.get("ada_cash", 0))))
+            ada_tot = ada_dig + ada_cash
+            gst_turnover = ada_tot
+            sched_bp["NatOfBus44ADA"] = [{
+                "NameOfBusiness": biz_name,
+                "CodeADA": str(data.get("ada_code", "16002"))
+            }]
+            sched_bp["PersumptiveInc44ADA"] = {
+                "GrsReceipt": ada_tot,
+                "GrsTrnOverBank44ADA": ada_dig,
+                "GrsTotalTrnOverInCash44ADA": ada_cash,
+                "GrsTrnOverAnyOthMode44ADA": 0,
+                "TotPersumptiveInc44ADA": bp_inc
+            }
+        elif biz_type == "44AE":
+            ae_vehicles = data.get("ae_vehicles", []) or []
+            goods_dtls = []
+            tot_ae = 0
+            for v in ae_vehicles[:10]:
+                reg_no = str(v.get("reg_no", "")).upper().replace(" ", "")[:11]
+                if not reg_no:
+                    continue
+                status_flag = str(v.get("status", "OWN")).upper()
+                if status_flag not in ("OWN", "LEASE", "HIRED"):
+                    status_flag = "OWN"
+                tonnage = int(max(0, min(100, round(clean_num(v.get("tonnage", 0))))))
+                months = int(max(1, min(12, round(clean_num(v.get("months", 12))))))
+                min_inc = (tonnage * 1000 * months) if tonnage > 12 else (7500 * months)
+                decl_inc = int(max(min_inc, round(clean_num(v.get("income", min_inc)))))
+                tot_ae += decl_inc
+                goods_dtls.append({
+                    "RegNumberGoodsCarriage": reg_no,
+                    "OwnedLeasedHiredFlag": status_flag,
+                    "TonnageCapacity": tonnage,
+                    "HoldingPeriod": months,
+                    "PresumptiveIncome": decl_inc
+                })
+            final_ae = max(bp_inc, tot_ae)
+            sched_bp["NatOfBus44AE"] = [{
+                "NameOfBusiness": biz_name,
+                "CodeAE": "11008"
+            }]
+            if goods_dtls:
+                sched_bp["GoodsDtlsUs44AE"] = goods_dtls
+            sched_bp["PersumptiveInc44AE"] = {
+                "TotPersumInc44AE": final_ae,
+                "TotalPersumptiveInc": final_ae,
+                "IncChargeableUnderBus": final_ae
+            }
+        else:
+            t_dig = int(round(clean_num(data.get("turn_digital", 0))))
+            t_cash = int(round(clean_num(data.get("turn_cash", 0))))
+            t_tot = t_dig + t_cash
+            gst_turnover = t_tot
+            p6 = int(round(t_dig * 0.06))
+            p8 = max(0, bp_inc - p6)
+            sched_bp["NatOfBus44AD"] = [{
+                "NameOfBusiness": biz_name,
                 "CodeAD": "09028"
-            }],
-            "PersumptiveInc44AD": {
+            }]
+            sched_bp["PersumptiveInc44AD"] = {
                 "GrsTotalTrnOver": t_tot,
                 "GrsTrnOverBank": t_dig,
                 "GrsTotalTrnOverInCash": t_cash,
@@ -297,32 +354,33 @@ def generate_itr_json(itr_form, profile, data, res_sel):
                 "PersumptiveInc44AD6Per": p6,
                 "PersumptiveInc44AD8Per": p8,
                 "TotPersumptiveInc44AD": bp_inc
-            },
-            "FinanclPartclrOfBusiness": {
-                "PartnerMemberOwnCapital": int(round(clean_num(bs.get("capital", 0)))),
-                "SecuredLoans": int(round(clean_num(bs.get("secured_loans", 0)))),
-                "UnSecuredLoans": int(round(clean_num(bs.get("unsecured_loans", 0)))),
-                "Advances": 0,
-                "SundryCreditors": int(round(clean_num(bs.get("creditors", 0)))),
-                "OthrCurrLiab": int(round(clean_num(bs.get("other_liab", 0)))),
-                "TotCapLiabilities": int(round(clean_num(bs.get("tot_liab", 0)))),
-                "FixedAssets": int(round(clean_num(bs.get("fixed_assets", 0)))),
-                "Investments": int(round(clean_num(bs.get("investments", 0)))),
-                "Inventories": int(round(clean_num(bs.get("closing_stock", 0)))),
-                "SundryDebtors": int(round(clean_num(bs.get("debtors", 0)))),
-                "BalWithBanks": int(round(clean_num(bs.get("bank_bal", 0)))),
-                "CashInHand": int(round(clean_num(bs.get("cash_in_hand", 0)))),
-                "LoansAndAdvances": 0,
-                "OtherAssets": int(round(clean_num(bs.get("other_assets", 0)))),
-                "TotalAssets": int(round(clean_num(bs.get("tot_assets", 0))))
             }
+
+        sched_bp["FinanclPartclrOfBusiness"] = {
+            "PartnerMemberOwnCapital": int(round(clean_num(bs.get("capital", 0)))),
+            "SecuredLoans": int(round(clean_num(bs.get("secured_loans", 0)))),
+            "UnSecuredLoans": int(round(clean_num(bs.get("unsecured_loans", 0)))),
+            "Advances": 0,
+            "SundryCreditors": int(round(clean_num(bs.get("creditors", 0)))),
+            "OthrCurrLiab": int(round(clean_num(bs.get("other_liab", 0)))),
+            "TotCapLiabilities": int(round(clean_num(bs.get("tot_liab", 0)))),
+            "FixedAssets": int(round(clean_num(bs.get("fixed_assets", 0)))),
+            "Investments": int(round(clean_num(bs.get("investments", 0)))),
+            "Inventories": int(round(clean_num(bs.get("closing_stock", 0)))),
+            "SundryDebtors": int(round(clean_num(bs.get("debtors", 0)))),
+            "BalWithBanks": int(round(clean_num(bs.get("bank_bal", 0)))),
+            "CashInHand": int(round(clean_num(bs.get("cash_in_hand", 0)))),
+            "LoansAndAdvances": 0,
+            "OtherAssets": int(round(clean_num(bs.get("other_assets", 0)))),
+            "TotalAssets": int(round(clean_num(bs.get("tot_assets", 0))))
         }
-        if str(profile.get("gstin", "")).strip():
+
+        if str(profile.get("gstin", "")).strip() and gst_turnover > 0:
             sched_bp["TurnoverGrsRcptForGSTIN"] = [{
                 "GSTINNo": str(profile.get("gstin")).upper().strip(),
-                "AmtTurnGrossRcptGSTIN": t_tot
+                "AmtTurnGrossRcptGSTIN": gst_turnover
             }]
-            sched_bp["TotalTurnoverGrsRcptGSTIN"] = t_tot
+            sched_bp["TotalTurnoverGrsRcptGSTIN"] = gst_turnover
 
         payload = {
             "ITR": {
@@ -453,7 +511,6 @@ def generate_itr_json(itr_form, profile, data, res_sel):
         }
         part_b_ti["DeductionsUnder10Aor10AA"] = 0
 
-        # ITR-3 Balance Sheet & Trading/P&L Summary
         root_obj["PARTA_BS_Summary"] = {
             "ProprietorCapital": int(round(clean_num(bs.get("capital", 0)))),
             "SecuredLoans": int(round(clean_num(bs.get("secured_loans", 0)))),
@@ -506,9 +563,17 @@ def get_portal_mirror_steps(itr_form, profile, data, res_sel):
     if res_sel["hp_rent"] > 0 or res_sel["hp_interest"] > 0:
         inc_rows.append(("Schedule HP — Rent / 24(a) 30% / 24(b) Int.", f"Rs. {fmt_inr(res_sel['hp_rent'])} / Rs. {fmt_inr(res_sel['hp_24a'])} / Rs. {fmt_inr(res_sel['hp_interest'])}"))
     if res_sel["business_profit"] > 0:
-        if data.get("is_44ad"):
+        b_type = data.get("biz_type", "44AD")
+        if b_type == "44AD":
             inc_rows.append(("Schedule BP (44AD) — Digital / Cash Turnover", f"Rs. {fmt_inr(data.get('turn_digital', 0))} / Rs. {fmt_inr(data.get('turn_cash', 0))}"))
             inc_rows.append(("Schedule BP (44AD) — Total Presumptive Income", f"Rs. {fmt_inr(res_sel['business_profit'])}"))
+        elif b_type == "44ADA":
+            inc_rows.append(("Schedule BP (44ADA) — Digital / Cash Receipts", f"Rs. {fmt_inr(data.get('ada_digital', 0))} / Rs. {fmt_inr(data.get('ada_cash', 0))}"))
+            inc_rows.append(("Schedule BP (44ADA) — Presumptive Income (50%+)", f"Rs. {fmt_inr(res_sel['business_profit'])}"))
+        elif b_type == "44AE":
+            v_cnt = len([v for v in (data.get("ae_vehicles") or []) if str(v.get("reg_no", "")).strip()])
+            inc_rows.append(("Schedule BP (44AE) — Goods Vehicles Declared", f"{v_cnt} Vehicle(s)"))
+            inc_rows.append(("Schedule BP (44AE) — Total Presumptive Income", f"Rs. {fmt_inr(res_sel['business_profit'])}"))
         else:
             inc_rows.append(("Schedule BP / Part A-P&L — Net Business Profit", f"Rs. {fmt_inr(res_sel['business_profit'])}"))
     if res_sel["stcg"] > 0 or res_sel["ltcg"] > 0:
