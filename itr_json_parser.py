@@ -33,35 +33,21 @@ def _find_first_key(obj, keys):
     return None
 
 
-def _sum_keys(obj, keys):
-    total = 0.0
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in keys:
-                total += _num(v)
-            else:
-                total += _sum_keys(v, keys)
-    elif isinstance(obj, list):
-        for item in obj:
-            total += _sum_keys(item, keys)
-    return total
-
-
 def _detect_itr_form(data, raw_text=""):
-    explicit = str(_find_first_key(data, ["FormName", "ItrForm", "form_name", "recommended_itr"]) or "").upper()
-    blob = f"{explicit} {raw_text[:600].upper()}"
+    explicit = str(
+        _find_first_key(data, ["FormName", "ItrForm", "form_name", "recommended_itr"]) or ""
+    ).upper()
+    head_blob = json.dumps(data)[:1500].upper()
+    blob = f"{explicit} {head_blob} {raw_text[:400].upper()}"
     for code in ("ITR-7", "ITR-6", "ITR-5", "ITR-4", "ITR-3", "ITR-2", "ITR-1"):
-        if code in blob or code.replace("-", "") in blob:
+        compact = code.replace("-", "")
+        if code in blob or compact in blob or f"FORM_{compact}" in blob:
             return code
-    if "ITR4" in json.dumps(data)[:500]:
-        return "ITR-4"
-    if "ITR1" in json.dumps(data)[:500]:
-        return "ITR-1"
     return "ITR-4"
 
 
 def _map_recommended_itr(form_code):
-    mapping = {
+    return {
         "ITR-1": "ITR-1 (Sahaj)",
         "ITR-2": "ITR-2",
         "ITR-3": "ITR-3",
@@ -69,12 +55,11 @@ def _map_recommended_itr(form_code):
         "ITR-5": "ITR-5 (Firm/LLP)",
         "ITR-6": "ITR-6 (Company)",
         "ITR-7": "ITR-7 (Trust/Institution)",
-    }
-    return mapping.get(form_code, "ITR-4 (Sugam)")
+    }.get(form_code, "ITR-4 (Sugam)")
 
 
 def parse_uploaded_json_for_autofill(raw_text):
-    """Parses App AI JSON or Portal ITR JSON (ITR-1 to ITR-7) into Tab 2 keys & archive metadata."""
+    """Parses Portal ITR JSON (ITR-1 to ITR-7) or App AI JSON into Tab 2 keys & metadata."""
     cleaned = str(raw_text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -86,8 +71,8 @@ def parse_uploaded_json_for_autofill(raw_text):
     form_code = _detect_itr_form(data, cleaned)
     rec_itr = _map_recommended_itr(form_code)
 
-    # Case 1: App AI JSON format
-    if "profile" in data and isinstance(data["profile"], dict) and "income" in data:
+    # Case 1: App AI JSON
+    if isinstance(data.get("profile"), dict) and isinstance(data.get("income"), dict):
         prof = data.get("profile") or {}
         inc = data.get("income") or {}
         ded = data.get("deductions") or {}
@@ -96,15 +81,25 @@ def parse_uploaded_json_for_autofill(raw_text):
             0.0, _num(inc.get("bank_total_credits")) - _num(inc.get("non_business_credits"))
         )
         pan = str(prof.get("pan", "")).upper().strip()
+        total_inc = (
+            _num(inc.get("gross_salary"))
+            + turn_dig
+            + _num(inc.get("savings_int"))
+            + _num(inc.get("fd_int"))
+            + _num(inc.get("dividend"))
+        )
         return {
             "source_type": "AI_JSON",
             "form_code": form_code,
             "recommended_itr": data.get("recommended_itr") or rec_itr,
             "meta": {
                 "pan": pan,
+                "name": str(prof.get("name", "")).strip(),
                 "ack_no": str(data.get("ack_no", "")).strip(),
+                "filing_date": str(data.get("filing_date", "")).strip(),
                 "filing_section": str(data.get("filing_section", "")).strip(),
                 "assessment_year": str(data.get("assessment_year", "")).strip(),
+                "total_income": total_inc,
                 "status": str(data.get("status", "Draft / Extracted")).strip(),
             },
             "session_fields": {
@@ -154,18 +149,12 @@ def parse_uploaded_json_for_autofill(raw_text):
     biz_profit = _num(
         _find_first_key(
             data,
-            [
-                "TotPresumInc44AD",
-                "PresumptiveInc44AD",
-                "TotalIncomeOfIW",
-                "ProfitsGainsBP",
-                "TotIncBP",
-            ],
+            ["TotPresumInc44AD", "PresumptiveInc44AD", "TotalIncomeOfIW", "ProfitsGainsBP", "TotIncBP"],
         )
     )
 
-    stcg = _sum_keys(data, ["STCG111A", "ShortTermCapGain111A", "TotalSTCG"])
-    ltcg = _sum_keys(data, ["LTCG112A", "LongTermCapGain112A", "TotalLTCG"])
+    stcg = _num(_find_first_key(data, ["TotalSTCG", "STCG111A", "ShortTermCapGain111A"]))
+    ltcg = _num(_find_first_key(data, ["TotalLTCG", "LTCG112A", "LongTermCapGain112A"]))
     sav_int = _num(_find_first_key(data, ["SavingsBankInterest", "InterestInc", "TotOthSrc"]))
     fd_int = _num(_find_first_key(data, ["InterestFromDeposits", "FDInterest"]))
     div_val = _num(_find_first_key(data, ["DividendInc", "TotDividend"]))
@@ -173,11 +162,13 @@ def parse_uploaded_json_for_autofill(raw_text):
     ded_80c = _num(_find_first_key(data, ["Section80C", "TotalChapterVIA"]))
     ded_80d = _num(_find_first_key(data, ["Section80D"]))
 
-    tds_val = _sum_keys(data, ["TotalTDSOnSalaries", "TotTDSOnOthThanSal", "TotalTaxDeducted"])
+    tds_val = _num(_find_first_key(data, ["TotalTaxDeducted", "TotalTDSOnSalaries", "TotTDSOnOthThanSal"]))
     adv_tax = _num(_find_first_key(data, ["AdvanceTax"]))
     sat_tax = _num(_find_first_key(data, ["SelfAssessmentTax"]))
 
+    total_income = _num(_find_first_key(data, ["TotalIncome", "AggregateIncome"]))
     ack_no = str(_find_first_key(data, ["AckNo", "AcknowledgementNumber", "ReceiptNo"]) or "").strip()
+    filing_date = str(_find_first_key(data, ["FilingDate", "CreationDate"]) or "").strip()
     filing_sec = str(_find_first_key(data, ["ReturnFileSec", "FilingSection"]) or "").strip()
     ay = str(_find_first_key(data, ["AssessmentYear", "AY"]) or "").strip()
 
@@ -185,7 +176,11 @@ def parse_uploaded_json_for_autofill(raw_text):
     biz_mode = (
         "44AD - Presumptive Business (6% / 8%)"
         if form_code == "ITR-4" and has_biz
-        else ("Normal Business / P&L" if form_code in ("ITR-3", "ITR-5", "ITR-6") and has_biz else "No Business Income")
+        else (
+            "Normal Business / P&L"
+            if form_code in ("ITR-3", "ITR-5", "ITR-6") and has_biz
+            else "No Business Income"
+        )
     )
 
     return {
@@ -194,9 +189,12 @@ def parse_uploaded_json_for_autofill(raw_text):
         "recommended_itr": rec_itr,
         "meta": {
             "pan": pan,
+            "name": full_name,
             "ack_no": ack_no,
+            "filing_date": filing_date,
             "filing_section": filing_sec,
             "assessment_year": ay,
+            "total_income": total_income,
             "status": "Portal JSON Imported",
         },
         "session_fields": {
@@ -224,3 +222,40 @@ def parse_uploaded_json_for_autofill(raw_text):
             "inp_sat": sat_tax,
         },
     }
+
+
+def build_sheet_archive_row(parsed, tax_payable=0.0, best_regime="New Regime"):
+    """Validates PAN and builds a clean archive row for ITR_Clients."""
+    meta = (parsed or {}).get("meta") or {}
+    fields = (parsed or {}).get("session_fields") or {}
+    pan = str(meta.get("pan") or fields.get("inp_pan") or "").upper().strip()
+    if not re.match(r"^[A-Z]{5}[0-9]{4}[A-Z]$", pan):
+        return None, "Valid PAN nahi mila; ITR_Clients mein auto-save rok diya gaya hai."
+
+    return {
+        "PAN": pan,
+        "Name": str(meta.get("name") or fields.get("inp_name") or "").strip(),
+        "AY": str(meta.get("assessment_year") or "").strip(),
+        "ITR_Form": str((parsed or {}).get("form_code") or "ITR-4").strip(),
+        "Filing_Sec": str(meta.get("filing_section") or "").strip(),
+        "Ack_No": str(meta.get("ack_no") or "").strip(),
+        "Filing_Date": str(meta.get("filing_date") or "").strip(),
+        "Total_Income": _num(meta.get("total_income")),
+        "Best_Regime": best_regime,
+        "Tax_Payable": _num(tax_payable),
+        "Status": str(meta.get("status") or "Imported").strip(),
+    }, None
+
+
+def apply_json_autofill_to_session(session_state, parsed, apply_fn=None):
+    """Writes parsed JSON into session_state and sets autofill_applied flag."""
+    fields = (parsed or {}).get("session_fields") or {}
+    if callable(apply_fn):
+        apply_fn(fields)
+    else:
+        for k, v in fields.items():
+            if v not in ("", None):
+                session_state[k] = v
+    session_state["recommended_itr"] = (parsed or {}).get("recommended_itr", "ITR-4 (Sugam)")
+    session_state["itr_json_meta"] = (parsed or {}).get("meta", {})
+    session_state["autofill_applied"] = True
