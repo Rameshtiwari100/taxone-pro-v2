@@ -108,6 +108,43 @@ if st.sidebar.button("Refresh Sheet Data"):
     st.cache_data.clear()
     st.rerun()
 
+if st.sidebar.button("Auto-Add Interest & Surcharge Columns"):
+    client = get_gsheet_client()
+    if not client:
+        st.sidebar.error("Google Sheet connected nahi hai.")
+    else:
+        try:
+            ws = client.open_by_url(SHEET_URL).worksheet("Tax_Rules_Master")
+            all_vals = ws.get_all_values()
+            if all_vals:
+                headers = [h.strip() for h in all_vals[0]]
+                new_cols = {
+                    "Int_234A_Pct": "1.0",
+                    "Int_234B_Pct": "1.0",
+                    "Int_234C_Pct": "1.0",
+                    "Fee_234F_Low": "1000",
+                    "Fee_234F_High": "5000",
+                    "Surcharge_JSON": "[[5000000, 0], [10000000, 10], [20000000, 15], [999999999, 25]]",
+                }
+                added = []
+                for col_name, def_val in new_cols.items():
+                    if col_name not in headers:
+                        col_idx = len(headers) + 1
+                        ws.update_cell(1, col_idx, col_name)
+                        for r_idx in range(2, len(all_vals) + 1):
+                            if any(cell.strip() for cell in all_vals[r_idx - 1]):
+                                ws.update_cell(r_idx, col_idx, def_val)
+                        headers.append(col_name)
+                        added.append(col_name)
+                if added:
+                    st.cache_data.clear()
+                    st.sidebar.success(f"Added: {', '.join(added)}")
+                    st.rerun()
+                else:
+                    st.sidebar.info("Saare 6 columns pehle se sheet mein maujood hain!")
+        except Exception as e:
+            st.sidebar.error(f"Update error: {e}")
+
 st.title("Income Tax Computation, Balance Sheet & ITD JSON Suite")
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
