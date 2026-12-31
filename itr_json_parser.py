@@ -58,8 +58,90 @@ def _map_recommended_itr(form_code):
     }.get(form_code, "ITR-4 (Sugam)")
 
 
+def _map_filing_section(code):
+    s = str(code or "").strip()
+    sec_map = {
+        "11": "139(1)",
+        "12": "139(4)",
+        "13": "142(1)",
+        "14": "148",
+        "15": "153A",
+        "16": "153C",
+        "17": "139(5)",
+        "18": "139(9)",
+        "20": "119(2)(b)",
+        "21": "139(8A)",
+    }
+    return sec_map.get(s, s)
+
+
+def _format_ay(ay_raw):
+    s = str(ay_raw or "").strip()
+    if re.match(r"^\d{4}$", s):
+        yr = int(s)
+        return f"{yr}-{str(yr + 1)[-2:]}"
+    return s
+
+
+def _extract_other_sources(data):
+    """Extracts Savings Interest, FD Interest, Dividend from OthersIncDtlsOthSrc or direct keys."""
+    sav_int, fd_int, div_val = 0.0, 0.0, 0.0
+    oth_list = _find_first_key(data, ["OthersIncDtlsOthSrc"])
+    if isinstance(oth_list, list):
+        for item in oth_list:
+            if not isinstance(item, dict):
+                continue
+            desc = str(item.get("OthSrcNatureDesc") or "").upper()
+            amt = _num(item.get("OthSrcOthAmount"))
+            if "SAV" in desc:
+                sav_int += amt
+            elif "IFD" in desc or "FD" in desc or "DEP" in desc:
+                fd_int += amt
+            elif "DIV" in desc:
+                div_val += amt
+
+    if sav_int == 0.0:
+        sav_int = _num(_find_first_key(data, ["SavingsBankInterest", "InterestInc"]))
+    if fd_int == 0.0:
+        fd_int = _num(_find_first_key(data, ["InterestFromDeposits", "FDInterest"]))
+    if div_val == 0.0:
+        div_val = _num(_find_first_key(data, ["DividendInc", "TotDividend"]))
+    return sav_int, fd_int, div_val
+
+
+def _extract_address(data):
+    addr_obj = _find_first_key(data, ["Address"])
+    if isinstance(addr_obj, dict):
+        parts = [
+            addr_obj.get("ResidenceNo"),
+            addr_obj.get("ResidenceName"),
+            addr_obj.get("RoadOrStreet"),
+            addr_obj.get("LocalityOrArea"),
+            addr_obj.get("CityOrTownOrDistrict"),
+            addr_obj.get("PinCode"),
+        ]
+        cleaned = [str(p).strip() for p in parts if p not in (None, "", "00", 0)]
+        if cleaned:
+            return ", ".join(cleaned)
+    return str(_find_first_key(data, ["AddrDetail", "ResidenceName", "ResidenceNo"]) or "").strip()
+
+
+def _extract_bank(data):
+    bank_list = _find_first_key(data, ["AddtnlBankDetails"])
+    if isinstance(bank_list, list) and bank_list:
+        b = bank_list[0] if isinstance(bank_list[0], dict) else {}
+        parts = [b.get("BankName"), b.get("BankAccountNo"), b.get("IFSCCode")]
+        cleaned = [str(p).strip() for p in parts if p not in (None, "")]
+        if cleaned:
+            return ", ".join(cleaned)
+    bname = str(_find_first_key(data, ["BankName"]) or "").strip()
+    acc = str(_find_first_key(data, ["BankAccountNo"]) or "").strip()
+    ifsc = str(_find_first_key(data, ["IFSCCode"]) or "").strip()
+    return ", ".join(p for p in (bname, acc, ifsc) if p)
+
+
 def parse_uploaded_json_for_autofill(raw_text):
-    """Parses Portal ITR JSON (ITR-1 to ITR-7) or App AI JSON into Tab 2 keys & metadata."""
+    """Parses Portal ITR JSON (ITR-1 to ITR-7) or App AI JSON into Tab 2 keys, Balance Sheet & metadata."""
     cleaned = str(raw_text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -98,10 +180,11 @@ def parse_uploaded_json_for_autofill(raw_text):
                 "ack_no": str(data.get("ack_no", "")).strip(),
                 "filing_date": str(data.get("filing_date", "")).strip(),
                 "filing_section": str(data.get("filing_section", "")).strip(),
-                "assessment_year": str(data.get("assessment_year", "")).strip(),
+                "assessment_year": _format_ay(data.get("assessment_year", "")),
                 "total_income": total_inc,
                 "status": str(data.get("status", "Draft / Extracted")).strip(),
             },
+            "balance_sheet": {},
             "session_fields": {
                 "inp_name": str(prof.get("name", "")).strip(),
                 "inp_pan": pan,
@@ -129,48 +212,91 @@ def parse_uploaded_json_for_autofill(raw_text):
         }
 
     # Case 2: Income Tax Portal ITR JSON (ITR-1 to ITR-7)
-    pan = str(_find_first_key(data, ["PANNo", "pan", "AssesseePAN"]) or "").upper().strip()
+    pan = str(_find_first_key(data, ["PAN", "PANNo", "AssesseeVerPAN", "AssesseePAN", "pan"]) or "").upper().strip()
     first_n = str(_find_first_key(data, ["FirstName"]) or "").strip()
     mid_n = str(_find_first_key(data, ["MiddleName"]) or "").strip()
     last_n = str(_find_first_key(data, ["SurNameOrOrgName", "LastName"]) or "").strip()
     full_name = " ".join(p for p in (first_n, mid_n, last_n) if p).strip()
+    if not full_name:
+        full_name = str(_find_first_key(data, ["AssesseeVerName"]) or "").strip()
 
     dob = str(_find_first_key(data, ["DOB", "DateOfBirth", "OrgFoundDate"]) or "").strip()
     mobile = str(_find_first_key(data, ["MobileNo", "MobileNoSec"]) or "").strip()
     email = str(_find_first_key(data, ["EmailAddress"]) or "").strip()
-    addr = str(_find_first_key(data, ["ResidenceNo", "AddrDetail"]) or "").strip()
-    ifsc = str(_find_first_key(data, ["IFSCCode"]) or "").strip()
-    acc_no = str(_find_first_key(data, ["BankAccountNo"]) or "").strip()
-    bank_str = ", ".join(p for p in (acc_no, ifsc) if p)
+    addr = _extract_address(data)
+    bank_str = _extract_bank(data)
 
     salary = _num(_find_first_key(data, ["GrossSalary", "Salary", "IncomeFromSal", "AllSalaries"]))
-    turn_dig = _num(_find_first_key(data, ["GrossTurnRecvBank", "TotReceiptBank", "TurnoverBank"]))
-    turn_cash = _num(_find_first_key(data, ["GrossTurnRecvCash", "TotReceiptCash", "TurnoverCash"]))
+    turn_dig = _num(
+        _find_first_key(
+            data,
+            ["GrsTrnOverBank", "GrossTurnRecvBank", "TotReceiptBank", "TurnoverBank"],
+        )
+    )
+    turn_cash = _num(
+        _find_first_key(
+            data,
+            ["GrsTotalTrnOverInCash", "GrossTurnRecvCash", "TotReceiptCash", "TurnoverCash"],
+        )
+    )
     biz_profit = _num(
         _find_first_key(
             data,
-            ["TotPresumInc44AD", "PresumptiveInc44AD", "TotalIncomeOfIW", "ProfitsGainsBP", "TotIncBP"],
+            [
+                "TotPersumptiveInc44AD",
+                "TotPresumInc44AD",
+                "PresumptiveInc44AD",
+                "IncChargeableUnderBus",
+                "IncomeFromBusinessProf",
+                "ProfitsGainsBP",
+                "TotIncBP",
+            ],
         )
     )
 
     stcg = _num(_find_first_key(data, ["TotalSTCG", "STCG111A", "ShortTermCapGain111A"]))
     ltcg = _num(_find_first_key(data, ["TotalLTCG", "LTCG112A", "LongTermCapGain112A"]))
-    sav_int = _num(_find_first_key(data, ["SavingsBankInterest", "InterestInc", "TotOthSrc"]))
-    fd_int = _num(_find_first_key(data, ["InterestFromDeposits", "FDInterest"]))
-    div_val = _num(_find_first_key(data, ["DividendInc", "TotDividend"]))
+    sav_int, fd_int, div_val = _extract_other_sources(data)
 
-    ded_80c = _num(_find_first_key(data, ["Section80C", "TotalChapterVIA"]))
-    ded_80d = _num(_find_first_key(data, ["Section80D"]))
+    ded_block = _find_first_key(data, ["DeductUndChapVIA", "UsrDeductUndChapVIA"]) or {}
+    ded_80c = _num(ded_block.get("Section80C") if isinstance(ded_block, dict) else _find_first_key(data, ["Section80C"]))
+    ded_80d = _num(ded_block.get("Section80D") if isinstance(ded_block, dict) else _find_first_key(data, ["Section80D"]))
 
-    tds_val = _num(_find_first_key(data, ["TotalTaxDeducted", "TotalTDSOnSalaries", "TotTDSOnOthThanSal"]))
-    adv_tax = _num(_find_first_key(data, ["AdvanceTax"]))
-    sat_tax = _num(_find_first_key(data, ["SelfAssessmentTax"]))
+    taxes_paid = _find_first_key(data, ["TaxesPaid"]) or {}
+    if isinstance(taxes_paid, dict):
+        tds_val = _num(taxes_paid.get("TDS"))
+        adv_tax = _num(taxes_paid.get("AdvanceTax"))
+        sat_tax = _num(taxes_paid.get("SelfAssessmentTax"))
+    else:
+        tds_val = _num(_find_first_key(data, ["TotalTaxDeducted", "TotalTDSonOthThanSals", "TotalTDSOnSalaries"]))
+        adv_tax = _num(_find_first_key(data, ["AdvanceTax"]))
+        sat_tax = _num(_find_first_key(data, ["SelfAssessmentTax"]))
 
     total_income = _num(_find_first_key(data, ["TotalIncome", "AggregateIncome"]))
     ack_no = str(_find_first_key(data, ["AckNo", "AcknowledgementNumber", "ReceiptNo"]) or "").strip()
-    filing_date = str(_find_first_key(data, ["FilingDate", "CreationDate"]) or "").strip()
-    filing_sec = str(_find_first_key(data, ["ReturnFileSec", "FilingSection"]) or "").strip()
-    ay = str(_find_first_key(data, ["AssessmentYear", "AY"]) or "").strip()
+    filing_date = str(_find_first_key(data, ["FilingDate", "JSONCreationDate", "CreationDate"]) or "").strip()
+    filing_sec = _map_filing_section(_find_first_key(data, ["ReturnFileSec", "FilingSection"]))
+    ay = _format_ay(_find_first_key(data, ["AssessmentYear", "AY"]))
+
+    fin_part = _find_first_key(data, ["FinanclPartclrOfBusiness"]) or {}
+    balance_sheet = {}
+    if isinstance(fin_part, dict):
+        balance_sheet = {
+            "capital": _num(fin_part.get("PartnerMemberOwnCapital")),
+            "secured_loans": _num(fin_part.get("SecuredLoans")),
+            "unsecured_loans": _num(fin_part.get("UnSecuredLoans")),
+            "advances": _num(fin_part.get("Advances")),
+            "sundry_creditors": _num(fin_part.get("SundryCreditors")),
+            "other_liabilities": _num(fin_part.get("OthrCurrLiab")),
+            "fixed_assets": _num(fin_part.get("FixedAssets")),
+            "investments": _num(fin_part.get("Investments")),
+            "inventories": _num(fin_part.get("Inventories")),
+            "sundry_debtors": _num(fin_part.get("SundryDebtors")),
+            "bank_balance": _num(fin_part.get("BalWithBanks")),
+            "cash_in_hand": _num(fin_part.get("CashInHand")),
+            "loans_and_advances": _num(fin_part.get("LoansAndAdvances")),
+            "other_assets": _num(fin_part.get("OtherAssets")),
+        }
 
     has_biz = (turn_dig + turn_cash + biz_profit) > 0
     biz_mode = (
@@ -197,6 +323,7 @@ def parse_uploaded_json_for_autofill(raw_text):
             "total_income": total_income,
             "status": "Portal JSON Imported",
         },
+        "balance_sheet": balance_sheet,
         "session_fields": {
             "inp_name": full_name,
             "inp_pan": pan,
@@ -258,4 +385,5 @@ def apply_json_autofill_to_session(session_state, parsed, apply_fn=None):
                 session_state[k] = v
     session_state["recommended_itr"] = (parsed or {}).get("recommended_itr", "ITR-4 (Sugam)")
     session_state["itr_json_meta"] = (parsed or {}).get("meta", {})
+    session_state["itr_json_balance_sheet"] = (parsed or {}).get("balance_sheet", {})
     session_state["autofill_applied"] = True
