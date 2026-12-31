@@ -498,78 +498,427 @@ def compute_tax_comparison(
     }
 
 
-def generate_computation_document(profile, comp, bs_totals):
-    """Generates Computation PDF (via reportlab/fpdf) or clean printable HTML fallback."""
-    lines = [
-        f"STATEMENT OF COMPUTATION OF TOTAL INCOME (AY {profile['ay']})",
-        "-" * 72,
-        f"Name: {profile['name']}    |    PAN: {profile['pan']}",
-        f"DOB: {profile['dob']}    |    ITR Form: {profile['itr_form']}    |    Section: {profile['filing_sec']}",
-        f"Ack No: {profile['ack_no']}    |    Filing Date: {profile['filing_date']}    |    Status: {profile['status']}",
-        f"Bank: {profile['bank']}",
-        f"Address: {profile['address']}",
-        "-" * 72,
-        f"1. Gross Salary: Rs. {profile['salary']:,.2f}",
-        f"2. Business Income ({profile['biz_mode']}): Rs. {profile['biz_profit']:,.2f} "
-        f"(Bank Turn: {profile['turn_dig']:,.0f}, Cash Turn: {profile['turn_cash']:,.0f})",
-        f"3. Capital Gains (STCG 111A + LTCG 112A): Rs. {profile['stcg'] + profile['ltcg']:,.2f}",
-        f"4. Other Sources (Savings + FD + Div): Rs. {profile['sav_int'] + profile['fd_int'] + profile['div']:,.2f}",
-        "-" * 72,
-        f"Recommended Regime: {comp['best_regime']}",
-        f"New Regime -> Total Income: Rs. {comp['new']['total_income']:,.2f} | Gross Tax: Rs. {comp['new']['gross_tax']:,.2f} | Net Payable/(Refund): Rs. {comp['new']['net_payable']:,.2f}",
-        f"Old Regime -> Total Income: Rs. {comp['old']['total_income']:,.2f} | Gross Tax: Rs. {comp['old']['gross_tax']:,.2f} | Net Payable/(Refund): Rs. {comp['old']['net_payable']:,.2f}",
-        f"Taxes Paid (TDS + Adv + SAT): Rs. {comp['taxes_paid']:,.2f}",
-        "-" * 72,
-        f"Balance Sheet Summary -> Total Liabilities: Rs. {bs_totals['liabilities']:,.2f} | Total Assets: Rs. {bs_totals['assets']:,.2f}",
-    ]
-
-    # Try ReportLab PDF
+def _fmt_inr(val, decimals=0):
+    """Formats numbers in Indian numbering system (e.g., 18,82,057 or 18,82,057.00)."""
     try:
+        v = float(val or 0.0)
+    except Exception:
+        v = 0.0
+    neg = v < 0
+    v = abs(v)
+    if decimals > 0:
+        s = f"{v:.{decimals}f}"
+        int_part, dec_part = s.split(".")
+    else:
+        int_part, dec_part = f"{round(v)}", ""
+
+    if len(int_part) > 3:
+        last3 = int_part[-3:]
+        rest = int_part[:-3]
+        parts = []
+        while len(rest) > 2:
+            parts.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            parts.append(rest)
+        formatted = ",".join(reversed(parts)) + "," + last3
+    else:
+        formatted = int_part
+
+    if dec_part:
+        formatted = f"{formatted}.{dec_part}"
+    return f"-{formatted}" if neg else formatted
+
+
+def generate_computation_document(profile, comp, bs_totals):
+    """Generates a professional CompuTax-style Computation PDF using ReportLab Platypus."""
+    ay_str = str(profile.get("ay") or "2026-27")
+    try:
+        fy_end_yr = int(ay_str.split("-")[0])
+        year_ended = f"31.03.{fy_end_yr}"
+    except Exception:
+        year_ended = "31.03.2026"
+
+    best_reg = comp.get("best_regime", "New Regime")
+    is_new = best_reg == "New Regime"
+    active = comp["new"] if is_new else comp["old"]
+    alt = comp["old"] if is_new else comp["new"]
+    alt_name = "Old Regime" if is_new else "New Regime"
+    regime_title = (
+        "Computation of Total Income [As per Section 115BAC (New Tax Regime)]"
+        if is_new
+        else "Computation of Total Income [As per Old Tax Regime]"
+    )
+
+    today_str = datetime.now().strftime("%d.%m.%Y")
+    name_upper = (profile.get("name") or "ASSESSEE").upper()
+    pan_upper = (profile.get("pan") or "").upper()
+
+    # Try ReportLab Platypus for professional CA-grade PDF
+    try:
+        from reportlab.lib import colors
         from reportlab.lib.pagesizes import A4
-        from reportlab.pdfgen import canvas
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
         buf = io.BytesIO()
-        c = canvas.Canvas(buf, pagesize=A4)
-        c.setFont("Helvetica-Bold", 12)
-        y = 800
-        for idx, line in enumerate(lines):
-            if idx == 1:
-                c.setFont("Helvetica", 9.5)
-            c.drawString(40, y, line[:105])
-            y -= 18
-            if y < 50:
-                c.showPage()
-                c.setFont("Helvetica", 9.5)
-                y = 800
-        c.save()
+        doc = SimpleDocTemplate(
+            buf,
+            pagesize=A4,
+            leftMargin=12 * mm,
+            rightMargin=12 * mm,
+            topMargin=12 * mm,
+            bottomMargin=14 * mm,
+        )
+
+        styles = getSampleStyleSheet()
+        title_style = ParagraphStyle(
+            "TitleBox",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=12.5,
+            textColor=colors.HexColor("#1B365D"),
+            alignment=1,
+            spaceAfter=2,
+        )
+        sub_style = ParagraphStyle(
+            "SubBox",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            textColor=colors.HexColor("#334155"),
+            alignment=1,
+            spaceAfter=6,
+        )
+        sec_style = ParagraphStyle(
+            "SecHead",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=9.5,
+            textColor=colors.white,
+        )
+        cell_lbl = ParagraphStyle("CellLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10)
+        cell_val = ParagraphStyle("CellVal", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=10)
+        cell_val_r = ParagraphStyle("CellValR", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=10, alignment=2)
+        cell_bold_r = ParagraphStyle("CellBoldR", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=10, alignment=2)
+        note_style = ParagraphStyle("NoteStyle", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=8, textColor=colors.HexColor("#334155"), leading=11)
+
+        story = []
+
+        # --- TOP BANNER ---
+        story.append(Paragraph(name_upper, title_style))
+        story.append(Paragraph(f"STATEMENT OF COMPUTATION OF TOTAL INCOME — A.Y. {ay_str} (Year Ended {year_ended})", sub_style))
+
+        # --- ASSESSEE PROFILE GRID (CompuTax Style) ---
+        prof_rows = [
+            [
+                Paragraph("Name of Assessee", cell_lbl),
+                Paragraph(name_upper, cell_val),
+                Paragraph("Assessment Year", cell_lbl),
+                Paragraph(ay_str, cell_val),
+            ],
+            [
+                Paragraph("PAN", cell_lbl),
+                Paragraph(pan_upper, cell_val),
+                Paragraph("Year Ended", cell_lbl),
+                Paragraph(year_ended, cell_val),
+            ],
+            [
+                Paragraph("Date of Birth", cell_lbl),
+                Paragraph(str(profile.get("dob") or "-"), cell_val),
+                Paragraph("ITR Form", cell_lbl),
+                Paragraph(str(profile.get("itr_form") or "ITR-4 (Sugam)"), cell_val),
+            ],
+            [
+                Paragraph("Status / Residential", cell_lbl),
+                Paragraph("Individual / Resident", cell_val),
+                Paragraph("Filing Section", cell_lbl),
+                Paragraph(str(profile.get("filing_sec") or "139(1)"), cell_val),
+            ],
+            [
+                Paragraph("Mobile No.", cell_lbl),
+                Paragraph(str(profile.get("mobile") or "-"), cell_val),
+                Paragraph("Ack. No. / Date", cell_lbl),
+                Paragraph(
+                    f"{profile.get('ack_no') or '-'} ({profile.get('filing_date') or '-'})",
+                    cell_val,
+                ),
+            ],
+            [
+                Paragraph("E-Mail", cell_lbl),
+                Paragraph(str(profile.get("email") or "-"), cell_val),
+                Paragraph("Filing Status", cell_lbl),
+                Paragraph(str(profile.get("status") or "Computed"), cell_val),
+            ],
+            [
+                Paragraph("Bank Details", cell_lbl),
+                Paragraph(str(profile.get("bank") or "-"), cell_val),
+                "",
+                "",
+            ],
+            [
+                Paragraph("Address", cell_lbl),
+                Paragraph(str(profile.get("address") or "-"), cell_val),
+                "",
+                "",
+            ],
+        ]
+        prof_tbl = Table(prof_rows, colWidths=[34 * mm, 66 * mm, 34 * mm, 52 * mm])
+        prof_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor("#1B365D")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+                    ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F1F5F9")),
+                    ("BACKGROUND", (2, 0), (2, 5), colors.HexColor("#F1F5F9")),
+                    ("SPAN", (1, 6), (3, 6)),
+                    ("SPAN", (1, 7), (3, 7)),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ]
+            )
+        )
+        story.append(prof_tbl)
+        story.append(Spacer(1, 5 * mm))
+
+        # --- SECTION HEADER BAR ---
+        sec_bar = Table([[Paragraph(regime_title, sec_style)]], colWidths=[186 * mm])
+        sec_bar.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#1B365D")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        story.append(sec_bar)
+
+        # --- COMPUTATION OF TOTAL INCOME TABLE ---
+        sal = float(profile.get("salary") or 0.0)
+        biz = float(profile.get("biz_profit") or 0.0)
+        stcg = float(profile.get("stcg") or 0.0)
+        ltcg = float(profile.get("ltcg") or 0.0)
+        sav = float(profile.get("sav_int") or 0.0)
+        fdi = float(profile.get("fd_int") or 0.0)
+        div = float(profile.get("div") or 0.0)
+        oth_tot = sav + fdi + div
+        cg_tot = stcg + ltcg
+        std_ded = min(75000.0, sal) if (is_new and sal > 0) else (min(50000.0, sal) if sal > 0 else 0.0)
+        net_sal = max(0.0, sal - std_ded)
+        gti = net_sal + biz + cg_tot + oth_tot
+        ch6a = 0.0 if is_new else max(0.0, active["deductions"] - std_ded)
+
+        comp_rows = [
+            [Paragraph("Particulars", cell_lbl), Paragraph("Amount (Rs.)", cell_bold_r), Paragraph("Total (Rs.)", cell_bold_r)]
+        ]
+        if sal > 0:
+            comp_rows.append([Paragraph("Income from Salaries (Gross)", cell_val), Paragraph(_fmt_inr(sal), cell_val_r), ""])
+            comp_rows.append([Paragraph("Less: Standard Deduction u/s 16(ia)", cell_val), Paragraph(f"({_fmt_inr(std_ded)})", cell_val_r), Paragraph(_fmt_inr(net_sal), cell_val_r)])
+        if biz > 0 or (float(profile.get("turn_dig") or 0) + float(profile.get("turn_cash") or 0)) > 0:
+            comp_rows.append([Paragraph(f"Income from Business & Profession ({profile.get('biz_mode')})", cell_lbl), "", Paragraph(_fmt_inr(biz), cell_bold_r)])
+        if cg_tot > 0:
+            if stcg > 0:
+                comp_rows.append([Paragraph("Short Term Capital Gains u/s 111A (@ 20%)", cell_val), Paragraph(_fmt_inr(stcg), cell_val_r), ""])
+            if ltcg > 0:
+                comp_rows.append([Paragraph("Long Term Capital Gains u/s 112A (@ 12.5% > 1.25L)", cell_val), Paragraph(_fmt_inr(ltcg), cell_val_r), ""])
+            comp_rows.append([Paragraph("Total Capital Gains", cell_lbl), "", Paragraph(_fmt_inr(cg_tot), cell_bold_r)])
+        if oth_tot > 0:
+            if sav > 0:
+                comp_rows.append([Paragraph("Interest from Savings Bank A/c", cell_val), Paragraph(_fmt_inr(sav), cell_val_r), ""])
+            if fdi > 0:
+                comp_rows.append([Paragraph("Interest from Fixed Deposits / Others", cell_val), Paragraph(_fmt_inr(fdi), cell_val_r), ""])
+            if div > 0:
+                comp_rows.append([Paragraph("Dividend Income", cell_val), Paragraph(_fmt_inr(div), cell_val_r), ""])
+            comp_rows.append([Paragraph("Total Income from Other Sources", cell_lbl), "", Paragraph(_fmt_inr(oth_tot), cell_bold_r)])
+
+        comp_rows.append([Paragraph("Gross Total Income", cell_lbl), "", Paragraph(_fmt_inr(gti), cell_bold_r)])
+        ded_label = (
+            "Less: Deductions under Chapter VI-A (Opted New Regime u/s 115BAC - Not Allowed)"
+            if is_new
+            else "Less: Deductions under Chapter VI-A (80C / 80D / 80TTA)"
+        )
+        comp_rows.append([Paragraph(ded_label, cell_val), "", Paragraph(_fmt_inr(ch6a), cell_val_r)])
+        comp_rows.append([Paragraph("Total Taxable Income (Rounded off u/s 288A)", cell_lbl), "", Paragraph(_fmt_inr(active["total_income"]), cell_bold_r)])
+
+        # Tax Calculation Rows
+        comp_rows.append([Paragraph("Tax on Total Income (Slab + Special Rate)", cell_val), "", Paragraph(_fmt_inr(active["slab_tax"] + active["special_tax"]), cell_val_r)])
+        if active["rebate_87a"] > 0:
+            comp_rows.append([Paragraph("Less: Rebate u/s 87A", cell_val), "", Paragraph(f"({_fmt_inr(active['rebate_87a'])})", cell_val_r)])
+        if active["surcharge"] > 0:
+            comp_rows.append([Paragraph("Add: Surcharge", cell_val), "", Paragraph(_fmt_inr(active["surcharge"]), cell_val_r)])
+        comp_rows.append([Paragraph("Add: Health & Education Cess @ 4%", cell_val), "", Paragraph(_fmt_inr(active["cess"]), cell_val_r)])
+        comp_rows.append([Paragraph("Total Tax Liability (incl. Interest/Fee if any)", cell_lbl), "", Paragraph(_fmt_inr(active["gross_tax"]), cell_bold_r)])
+        comp_rows.append([Paragraph("Less: Taxes Paid (TDS + Advance Tax + Self-Assessment Tax)", cell_val), "", Paragraph(_fmt_inr(comp["taxes_paid"]), cell_val_r)])
+        comp_rows.append([Paragraph("Net Tax Payable / (-Refundable)", cell_lbl), "", Paragraph(_fmt_inr(active["net_payable"], 2), cell_bold_r)])
+
+        comp_tbl = Table(comp_rows, colWidths=[122 * mm, 32 * mm, 32 * mm])
+        comp_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#1B365D")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EFF6FF")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3.2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3.2),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ]
+            )
+        )
+        story.append(comp_tbl)
+        story.append(Spacer(1, 2.5 * mm))
+
+        diff_reg = round(alt["gross_tax"] - active["gross_tax"], 2)
+        story.append(
+            Paragraph(
+                f"Note: Alternate ({alt_name}) Total Income = Rs. {_fmt_inr(alt['total_income'])} | "
+                f"Total Tax Liability = Rs. {_fmt_inr(alt['gross_tax'])} (Tax Saving in {best_reg}: Rs. {_fmt_inr(abs(diff_reg))})",
+                note_style,
+            )
+        )
+        story.append(Spacer(1, 4 * mm))
+
+        # --- 44AD BUSINESS TURNOVER & PROFIT TABLE (IF APPLICABLE) ---
+        t_dig = float(profile.get("turn_dig") or 0.0)
+        t_cash = float(profile.get("turn_cash") or 0.0)
+        t_tot = t_dig + t_cash
+        if t_tot > 0:
+            biz_bar = Table([[Paragraph("Income Declared u/s 44AD — Income From Business", sec_style)]], colWidths=[186 * mm])
+            biz_bar.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#334155")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
+            story.append(biz_bar)
+
+            net_pct = (biz / t_tot * 100.0) if t_tot > 0 else 0.0
+            b_rows = [
+                [Paragraph("Gross Receipts / Turnover (Digital / Banking Mode)", cell_val), Paragraph(_fmt_inr(t_dig, 2), cell_val_r), Paragraph("Min 6.00%", cell_val_r)],
+                [Paragraph("Gross Receipts / Turnover (Cash Mode)", cell_val), Paragraph(_fmt_inr(t_cash, 2), cell_val_r), Paragraph("Min 8.00%", cell_val_r)],
+                [Paragraph("Gross Receipts / Turnover (Total)", cell_lbl), Paragraph(_fmt_inr(t_tot, 2), cell_bold_r), Paragraph("100.00%", cell_bold_r)],
+                [Paragraph("Net Profit Declared u/s 44AD", cell_lbl), Paragraph(_fmt_inr(biz, 2), cell_bold_r), Paragraph(f"{net_pct:.2f}%", cell_bold_r)],
+            ]
+            b_tbl = Table(b_rows, colWidths=[122 * mm, 38 * mm, 26 * mm])
+            b_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#334155")),
+                        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F8FAFC")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                    ]
+                )
+            )
+            story.append(b_tbl)
+            story.append(Spacer(1, 4 * mm))
+
+        # --- BALANCE SHEET SUMMARY (IF NON-ZERO) ---
+        if (bs_totals.get("liabilities", 0) + bs_totals.get("assets", 0)) > 0:
+            bs_bar = Table([[Paragraph("Financial Particulars of Business (Balance Sheet Summary)", sec_style)]], colWidths=[186 * mm])
+            bs_bar.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#334155")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
+            story.append(bs_bar)
+            bs_rows = [
+                [
+                    Paragraph("Total Capital & Liabilities", cell_lbl),
+                    Paragraph(f"Rs. {_fmt_inr(bs_totals['liabilities'], 2)}", cell_bold_r),
+                    Paragraph("Total Assets", cell_lbl),
+                    Paragraph(f"Rs. {_fmt_inr(bs_totals['assets'], 2)}", cell_bold_r),
+                ]
+            ]
+            bs_tbl = Table(bs_rows, colWidths=[50 * mm, 43 * mm, 50 * mm, 43 * mm])
+            bs_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#334155")),
+                        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                    ]
+                )
+            )
+            story.append(bs_tbl)
+            story.append(Spacer(1, 6 * mm))
+
+        # --- SIGNATURE & FOOTER ---
+        sig_rows = [
+            [
+                Paragraph(f"Date: {today_str}", cell_val),
+                Paragraph(f"TaxOne Pro Computation [{name_upper}]", ParagraphStyle("Ctr", parent=cell_val, alignment=1)),
+                Paragraph("Signature", ParagraphStyle("Rgt", parent=cell_lbl, alignment=2)),
+            ],
+            [
+                "",
+                "",
+                Paragraph(f"({name_upper})", ParagraphStyle("Rgt2", parent=cell_val, alignment=2)),
+            ],
+        ]
+        sig_tbl = Table(sig_rows, colWidths=[50 * mm, 86 * mm, 50 * mm])
+        sig_tbl.setStyle(
+            TableStyle(
+                [
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.5, colors.HexColor("#94A3B8")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        story.append(sig_tbl)
+
+        doc.build(story)
         return buf.getvalue(), "pdf"
     except Exception:
         pass
 
-    # Try FPDF
-    try:
-        from fpdf import FPDF
-
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("Helvetica", size=10)
-        for line in lines:
-            safe_line = line.encode("latin-1", "replace").decode("latin-1")
-            pdf.cell(0, 8, txt=safe_line, ln=True)
-        out = pdf.output(dest="S")
-        return (out.encode("latin-1") if isinstance(out, str) else bytes(out)), "pdf"
-    except Exception:
-        pass
-
-    # Clean Printable HTML fallback
-    body_text = "\n".join(lines)
-    html = (
-        "<html><head><meta charset='utf-8'><title>Income Tax Computation</title>"
-        "<style>body{font-family:Arial,sans-serif;padding:24px;line-height:1.6;}pre{font-size:13px;}</style>"
-        "</head><body><h2>Income Tax Computation</h2><pre>"
-        + body_text
-        + "</pre></body></html>"
-    )
+    # Styled HTML fallback (if reportlab is not installed)
+    html = f"""<html><head><meta charset='utf-8'><title>Computation - {name_upper}</title>
+    <style>
+      body{{font-family:Arial,sans-serif;padding:24px;color:#1e293b;}}
+      h2{{text-align:center;color:#1b365d;margin-bottom:4px;}}
+      table{{width:100%;border-collapse:collapse;margin-bottom:14px;font-size:13px;}}
+      th,td{{border:1px solid #cbd5e1;padding:6px 8px;}}
+      th{{background:#1b365d;color:#fff;text-align:left;}}
+      .r{{text-align:right;}}
+    </style></head><body>
+    <h2>{name_upper} — Computation of Total Income (A.Y. {ay_str})</h2>
+    <table>
+      <tr><td><b>PAN</b></td><td>{pan_upper}</td><td><b>ITR Form</b></td><td>{profile.get('itr_form')}</td></tr>
+      <tr><td><b>Section</b></td><td>{profile.get('filing_sec')}</td><td><b>Ack No</b></td><td>{profile.get('ack_no')}</td></tr>
+      <tr><td><b>Bank</b></td><td colspan='3'>{profile.get('bank')}</td></tr>
+      <tr><td><b>Address</b></td><td colspan='3'>{profile.get('address')}</td></tr>
+    </table>
+    <table>
+      <tr><th colspan='2'>{regime_title}</th></tr>
+      <tr><td>Total Taxable Income</td><td class='r'><b>Rs. {_fmt_inr(active['total_income'])}</b></td></tr>
+      <tr><td>Gross Tax Liability</td><td class='r'>Rs. {_fmt_inr(active['gross_tax'], 2)}</td></tr>
+      <tr><td>Less: Taxes Paid</td><td class='r'>Rs. {_fmt_inr(comp['taxes_paid'], 2)}</td></tr>
+      <tr><td><b>Net Tax Payable / (-Refundable)</b></td><td class='r'><b>Rs. {_fmt_inr(active['net_payable'], 2)}</b></td></tr>
+    </table>
+    </body></html>"""
     return html.encode("utf-8"), "html"
 
 
