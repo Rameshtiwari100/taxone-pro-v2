@@ -1,8 +1,9 @@
 import json
-from datetime import datetime
+import math
+from datetime import datetime, date
 from fpdf import FPDF
 
-# Built-in fallback rules (agar Google Sheet connect na ho)
+# Built-in fallback rules (FY 2025-26 / AY 2026-27)
 DEFAULT_RULES = {
     "2025-26": {
         "New": {
@@ -48,6 +49,11 @@ def round_10(val):
     return int(round(val / 10.0) * 10)
 
 
+def floor_100(val):
+    """Round down to nearest Rs. 100 for Section 234A/B/C interest"""
+    return int(max(0, math.floor(val / 100.0) * 100))
+
+
 def fmt_inr(val):
     """Format number in Indian Comma Style (e.g., 10,86,400)"""
     val = int(round(val))
@@ -74,6 +80,29 @@ def get_ay_from_fy(fy_str):
         return f"{y1 + 1}-{y1 + 2}", f"31.03.{y1 + 1}"
     except Exception:
         return "2026-2027", "31.03.2026"
+
+
+def parse_date_safe(d_str):
+    s = str(d_str or "").strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+def get_age_at_fy_end(dob_str, fy_str="2025-26"):
+    dob = parse_date_safe(dob_str)
+    if not dob:
+        return 35
+    try:
+        y_end = int(fy_str.split("-")[0]) + 1
+    except Exception:
+        y_end = 2026
+    fy_end = date(y_end, 3, 31)
+    age = fy_end.year - dob.year - ((fy_end.month, fy_end.day) < (dob.month, dob.day))
+    return max(0, age)
 
 
 def parse_sheet_rules(records):
@@ -129,7 +158,99 @@ def calculate_slab_tax_detailed(income, slabs):
     return round(tax), exemption_limit, breakdown
 
 
-def compute_tax_for_regime(data, rule, regime_name):
+def calculate_auto_interest(total_tax_liability, tds_paid, advance_tax, total_income,
+                            exemption_limit, fy_str, filing_date_str, due_date_str,
+                            is_44ad=False, challan_list=None):
+    """Auto-calculates Section 234A, 234B, 234C Interest and Section 234F Late Fee."""
+    try:
+        y1 = int(fy_str.split("-")[0])
+    except Exception:
+        y1 = 2025
+    ay_start = date(y1 + 1, 4, 1)
+
+    due_dt = parse_date_safe(due_date_str) or date(y1 + 1, 7, 31)
+    file_dt = parse_date_safe(filing_date_str) or date.today()
+
+    assessed_tax = max(0.0, total_tax_liability - tds_paid)
+    unpaid_for_234a = max(0.0, total_tax_liability - tds_paid - advance_tax)
+
+    # 1. Section 234F (Late Filing Fee)
+    fee_234f = 0
+    if file_dt > due_dt and total_income > exemption_limit:
+        fee_234f = 1000 if total_income <= 500000 else 5000
+
+    # 2. Section 234A (Late Filing Interest - 1% per month or part of month)
+    int_234a = 0
+    if file_dt > due_dt and unpaid_for_234a > 0:
+        months_a = (file_dt.year - due_dt.year) * 12 + (file_dt.month - due_dt.month)
+        if file_dt.day > due_dt.day:
+            months_a += 1
+        months_a = max(1, months_a)
+        int_234a = round(floor_100(unpaid_for_234a) * 0.01 * months_a)
+
+    # 3. Section 234B (Default in Advance Tax - if assessed tax >= 10,000 & paid < 90%)
+    int_234b = 0
+    if assessed_tax >= 10000 and advance_tax < (0.90 * assessed_tax):
+        shortfall_b = max(0.0, assessed_tax - advance_tax)
+        if file_dt >= ay_start:
+            months_b = (file_dt.year - ay_start.year) * 12 + (file_dt.month - ay_start.month) + 1
+        else:
+            months_b = 1
+        months_b = max(1, months_b)
+        int_234b = round(floor_100(shortfall_b) * 0.01 * months_b)
+
+    # 4. Section 234C (Deferment of Advance Tax Installments)
+    int_234c = 0
+    if assessed_tax >= 10000:
+        # Parse advance tax payments by date from challan_list if available
+        q1_paid = q2_paid = q3_paid = q4_paid = 0.0
+        d_q1 = date(y1, 6, 15)
+        d_q2 = date(y1, 9, 15)
+        d_q3 = date(y1, 12, 15)
+        d_q4 = date(y1 + 1, 3, 15)
+        has_adv_challans = False
+        for ch in (challan_list or []):
+            ch_dt = parse_date_safe(ch.get("date", ""))
+            amt = clean_num(ch.get("amount", 0))
+            if ch_dt and amt > 0 and ch_dt <= date(y1 + 1, 3, 31):
+                has_adv_challans = True
+                if ch_dt <= d_q1:
+                    q1_paid += amt
+                if ch_dt <= d_q2:
+                    q2_paid += amt
+                if ch_dt <= d_q3:
+                    q3_paid += amt
+                if ch_dt <= d_q4:
+                    q4_paid += amt
+        if not has_adv_challans:
+            # If user entered lumpsum Advance Tax without dates, assume paid before Mar 15
+            q4_paid = advance_tax
+
+        if is_44ad:
+            # u/s 211(1)(b): 44AD/44ADA liable only in 4th installment (100% by 15 Mar)
+            sf4 = max(0.0, assessed_tax - q4_paid)
+            int_234c = round(floor_100(sf4) * 0.01)
+        else:
+            c1 = round(floor_100(assessed_tax * 0.15 - q1_paid) * 0.03) if q1_paid < assessed_tax * 0.12 else 0
+            c2 = round(floor_100(assessed_tax * 0.45 - q2_paid) * 0.03) if q2_paid < assessed_tax * 0.36 else 0
+            c3 = round(floor_100(assessed_tax * 0.75 - q3_paid) * 0.03) if q3_paid < assessed_tax * 0.75 else 0
+            c4 = round(floor_100(assessed_tax * 1.00 - q4_paid) * 0.01) if q4_paid < assessed_tax else 0
+            int_234c = c1 + c2 + c3 + c4
+
+    return int_234a, int_234b, int_234c, fee_234f
+
+
+def compute_tax_for_regime(data, rule, regime_name, dob_str="", fy_str="2025-26"):
+    age = get_age_at_fy_end(dob_str, fy_str)
+    slabs = [list(s) for s in rule["Slabs"]]
+
+    # Auto Senior / Super Senior Citizen Slabs for Old Regime
+    if regime_name == "Old":
+        if age >= 80:
+            slabs = [[500000, 0], [1000000, 20], [999999999, 30]]
+        elif age >= 60:
+            slabs = [[300000, 0], [500000, 5], [1000000, 20], [999999999, 30]]
+
     gross_salary = clean_num(data.get("gross_salary", 0))
     std_ded = min(gross_salary, rule["Std_Ded"]) if gross_salary > 0 else 0
     net_salary = max(0, gross_salary - std_ded)
@@ -141,7 +262,6 @@ def compute_tax_for_regime(data, rule, regime_name):
     nav = max(0, rent_received - muni_tax)
     ded_24a = round(nav * 0.30) if nav > 0 else 0
     net_hp = nav - ded_24a - hp_interest
-    # In New Regime, self-occupied/let-out HP loss cannot be set off against other heads
     if regime_name == "New" and net_hp < 0:
         net_hp_effective = 0
     else:
@@ -169,7 +289,6 @@ def compute_tax_for_regime(data, rule, regime_name):
     if regime_name == "New":
         allowable_ded = 0.0
     else:
-        # Cap deductions at normal income (excluding special rate CG)
         normal_gti = max(0, gti - stcg - ltcg)
         allowable_ded = min(total_claimed_ded, normal_gti)
 
@@ -177,7 +296,7 @@ def compute_tax_for_regime(data, rule, regime_name):
     total_income_rounded = round_10(total_income_exact)
 
     normal_income = max(0, total_income_rounded - stcg - ltcg)
-    normal_tax, exemption_limit, slab_breakdown = calculate_slab_tax_detailed(normal_income, rule["Slabs"])
+    normal_tax, exemption_limit, slab_breakdown = calculate_slab_tax_detailed(normal_income, slabs)
 
     # Special Rate Tax
     stcg_tax = round(stcg * (rule["STCG_Rate"] / 100.0))
@@ -185,30 +304,63 @@ def compute_tax_for_regime(data, rule, regime_name):
     ltcg_tax = round(taxable_ltcg * (rule["LTCG_Rate"] / 100.0))
     cg_tax = stcg_tax + ltcg_tax
 
-    # Rebate u/s 87A (applicable on normal income if total income <= limit)
+    # Auto Rebate u/s 87A + Marginal Relief (New Regime)
     rebate = 0
     if normal_income <= rule["Rebate_Limit"]:
         rebate = min(normal_tax, rule["Max_Rebate"])
+    elif regime_name == "New":
+        excess_inc = normal_income - rule["Rebate_Limit"]
+        if normal_tax > excess_inc:
+            rebate = round(normal_tax - excess_inc)
 
     tax_after_rebate = max(0, normal_tax - rebate) + cg_tax
-    cess = round(tax_after_rebate * (rule["Cess_Pct"] / 100.0))
-    total_tax_liability = tax_after_rebate + cess
 
-    # Prepaid Taxes & Interest
+    # Auto Surcharge (> 50 Lakh)
+    surcharge = 0
+    if total_income_rounded > 5000000:
+        if total_income_rounded <= 10000000:
+            sr_rate = 0.10
+        elif total_income_rounded <= 20000000:
+            sr_rate = 0.15
+        else:
+            sr_rate = 0.25 if regime_name == "New" else 0.25
+        surcharge = round(tax_after_rebate * sr_rate)
+
+    cess = round((tax_after_rebate + surcharge) * (rule["Cess_Pct"] / 100.0))
+    total_tax_liability = tax_after_rebate + surcharge + cess
+
+    # Prepaid Taxes & Auto Interest u/s 234A/B/C/F
     tds_paid = clean_num(data.get("tds_paid", 0))
     advance_tax = clean_num(data.get("advance_tax", 0))
     self_asst_tax = clean_num(data.get("self_asst_tax", 0))
-    int_234a = clean_num(data.get("int_234a", 0))
-    int_234b = clean_num(data.get("int_234b", 0))
-    int_234c = clean_num(data.get("int_234c", 0))
-    total_interest = int_234a + int_234b + int_234c
 
+    if data.get("auto_interest", True):
+        int_234a, int_234b, int_234c, fee_234f = calculate_auto_interest(
+            total_tax_liability=total_tax_liability,
+            tds_paid=tds_paid,
+            advance_tax=advance_tax,
+            total_income=total_income_rounded,
+            exemption_limit=exemption_limit,
+            fy_str=fy_str,
+            filing_date_str=data.get("filing_date", ""),
+            due_date_str=data.get("due_date", ""),
+            is_44ad=data.get("is_44ad", False),
+            challan_list=data.get("challan_list", [])
+        )
+    else:
+        int_234a = clean_num(data.get("int_234a", 0))
+        int_234b = clean_num(data.get("int_234b", 0))
+        int_234c = clean_num(data.get("int_234c", 0))
+        fee_234f = clean_num(data.get("fee_234f", 0))
+
+    total_interest = int_234a + int_234b + int_234c + fee_234f
     tax_before_self_asst = total_tax_liability - tds_paid - advance_tax + total_interest
     net_payable_exact = tax_before_self_asst - self_asst_tax
     net_payable_rounded = round_10(net_payable_exact)
 
     return {
         "regime": regime_name,
+        "age": age,
         "gross_salary": gross_salary,
         "std_ded": std_ded,
         "net_salary": net_salary,
@@ -233,6 +385,7 @@ def compute_tax_for_regime(data, rule, regime_name):
         "normal_tax": normal_tax,
         "cg_tax": cg_tax,
         "rebate": rebate,
+        "surcharge": surcharge,
         "tax_after_rebate": tax_after_rebate,
         "cess": cess,
         "total_tax_liability": total_tax_liability,
@@ -243,6 +396,7 @@ def compute_tax_for_regime(data, rule, regime_name):
         "int_234a": int_234a,
         "int_234b": int_234b,
         "int_234c": int_234c,
+        "fee_234f": fee_234f,
         "net_payable_rounded": net_payable_rounded,
     }
 
@@ -283,7 +437,7 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
     pdf.add_page()
     pdf.set_margins(10, 10, 10)
 
-    # --- 1. TOP ASSESSEE PROFILE GRID (CompuTax Style) ---
+    # --- 1. TOP ASSESSEE PROFILE GRID ---
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 6, safe_txt(profile.get("name", "")).upper(), ln=1, align="L")
     pdf.set_font("Helvetica", "", 8.5)
@@ -333,14 +487,14 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
 
     def comp_line(label, col1="", col2="", bold=False, indent=0, top_line=False):
         pdf.set_font("Helvetica", "B" if bold else "", 8.5)
-        pdf.cell(indent, 5, "")
+        if indent > 0:
+            pdf.cell(indent, 5, "")
         pdf.cell(130 - indent, 5, safe_txt(label), border=0)
         b1 = "T" if top_line and col1 != "" else 0
         b2 = "T" if top_line and col2 != "" else 0
         pdf.cell(30, 5, safe_txt(col1), border=b1, align="R")
         pdf.cell(30, 5, safe_txt(col2), border=b2, align="R", ln=1)
 
-    # Chapter IV A - Salary
     if res_selected["gross_salary"] > 0:
         comp_line("Income from Salaries (Chapter IV A)", bold=True)
         comp_line("Gross Salary", col1=fmt_inr(res_selected["gross_salary"]), indent=5)
@@ -348,11 +502,8 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
         comp_line("Net Taxable Salary", col2=fmt_inr(res_selected["net_salary"]), bold=True, indent=5, top_line=True)
         pdf.ln(1)
 
-    # Chapter IV C - House Property
     if res_selected["hp_rent"] > 0 or res_selected["hp_interest"] > 0:
         comp_line("Income from House Property (Chapter IV C)", bold=True)
-        if profile.get("hp_address"):
-            comp_line(profile.get("hp_address"), indent=5)
         comp_line("Annual Rental Value u/s 23", col1=fmt_inr(res_selected["hp_rent"]), indent=5)
         if res_selected["hp_muni_tax"] > 0:
             comp_line("Less: Municipal Taxes Paid", col1=fmt_inr(res_selected["hp_muni_tax"]), indent=5)
@@ -362,14 +513,12 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
         comp_line("Net Income from House Property", col2=fmt_inr(res_selected["net_hp"]), bold=True, indent=5, top_line=True)
         pdf.ln(1)
 
-    # Chapter IV D - Business or Profession
     if res_selected["business_profit"] > 0:
         comp_line("Income from Business or Profession (Chapter IV D)", bold=True)
-        b_label = "Income u/s 44AD / 44ADA (Presumptive)" if data.get("is_44ad") else "Net Business / Profession Profit"
+        b_label = "Income u/s 44AD / 44ADA (Presumptive)" if data.get("is_44ad") else "Net Profit as per P&L Account"
         comp_line(b_label, col1=fmt_inr(res_selected["business_profit"]), col2=fmt_inr(res_selected["business_profit"]), indent=5)
         pdf.ln(1)
 
-    # Chapter IV E - Capital Gains
     if res_selected["stcg"] > 0 or res_selected["ltcg"] > 0:
         comp_line("Income from Capital Gains (Chapter IV E)", bold=True)
         if res_selected["stcg"] > 0:
@@ -379,11 +528,10 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
         comp_line("Total Capital Gains", col2=fmt_inr(res_selected["stcg"] + res_selected["ltcg"]), bold=True, indent=5)
         pdf.ln(1)
 
-    # Chapter IV F - Other Sources
     if res_selected["other_sources"] > 0:
         comp_line("Income from Other Sources (Chapter IV F)", bold=True)
         if data.get("savings_int", 0) > 0:
-            comp_line("Interest from Savings Bank A/c (as per Annexure)", col1=fmt_inr(data.get("savings_int", 0)), indent=5)
+            comp_line("Interest from Savings Bank A/c", col1=fmt_inr(data.get("savings_int", 0)), indent=5)
         if data.get("fd_int", 0) > 0:
             comp_line("Interest from FD / Others", col1=fmt_inr(data.get("fd_int", 0)), indent=5)
         if data.get("dividend", 0) > 0:
@@ -391,11 +539,9 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
         comp_line("Total Income from Other Sources", col2=fmt_inr(res_selected["other_sources"]), bold=True, indent=5, top_line=True)
         pdf.ln(1)
 
-    # Gross Total Income
     comp_line("Gross Total Income", col2=fmt_inr(res_selected["gti"]), bold=True, top_line=True)
     pdf.ln(1)
 
-    # Chapter VI-A Deductions
     comp_line("Less: Deductions (Chapter VI-A)", bold=True)
     if data.get("ded_80c", 0) > 0:
         comp_line("u/s 80C (LIC / ULIP / PPF / ELSS)", col1=fmt_inr(data.get("ded_80c", 0)), indent=5)
@@ -407,10 +553,7 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
         comp_line("Other Chapter VI-A Deductions", col1=fmt_inr(data.get("ded_other", 0)), indent=5)
 
     if res_selected["regime"] == "New":
-        comp_line(
-            "Allowable Deduction (Opted New Tax Regime u/s 115BAC - Ch. VI-A not allowed)",
-            col2="0", indent=5
-        )
+        comp_line("Allowable Deduction (New Regime u/s 115BAC - Ch. VI-A not allowed)", col2="0", indent=5)
     else:
         comp_line("Allowable Chapter VI-A Deduction", col2=fmt_inr(res_selected["allowable_ded"]), bold=True, indent=5)
 
@@ -424,9 +567,11 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
     # --- 3. TAX CALCULATION SUMMARY ---
     comp_line(f"Tax Due (Exemption Limit Rs. {fmt_inr(res_selected['exemption_limit'])})", col2=fmt_inr(res_selected["normal_tax"]))
     if res_selected["cg_tax"] > 0:
-        comp_line("Tax on Capital Gains (Special Rates 111A / 112A)", col2=fmt_inr(res_selected["cg_tax"]))
+        comp_line("Tax on Capital Gains (111A / 112A)", col2=fmt_inr(res_selected["cg_tax"]))
     if res_selected["rebate"] > 0:
-        comp_line("Less: Rebate u/s 87A", col2=fmt_inr(-res_selected["rebate"]))
+        comp_line("Less: Rebate / Marginal Relief u/s 87A", col2=fmt_inr(-res_selected["rebate"]))
+    if res_selected["surcharge"] > 0:
+        comp_line("Add: Surcharge", col2=fmt_inr(res_selected["surcharge"]))
     comp_line("Add: Health & Education Cess (HEC) @ 4.00%", col2=fmt_inr(res_selected["cess"]))
     comp_line("Total Tax Liability", col2=fmt_inr(res_selected["total_tax_liability"]), bold=True, top_line=True)
 
@@ -435,7 +580,12 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
     if res_selected["advance_tax"] > 0:
         comp_line("Less: Advance Tax Paid", col2=fmt_inr(res_selected["advance_tax"]))
     if res_selected["total_interest"] > 0:
-        comp_line("Add: Interest u/s 234A / 234B / 234C", col2=fmt_inr(res_selected["total_interest"]))
+        comp_line(
+            f"Add: Interest & Fee (234A:{fmt_inr(res_selected['int_234a'])}, "
+            f"234B:{fmt_inr(res_selected['int_234b'])}, 234C:{fmt_inr(res_selected['int_234c'])}, "
+            f"234F:{fmt_inr(res_selected['fee_234f'])})",
+            col2=fmt_inr(res_selected["total_interest"])
+        )
     if res_selected["self_asst_tax"] > 0:
         comp_line("Less: Self Assessment Tax u/s 140A", col2=fmt_inr(res_selected["self_asst_tax"]))
 
@@ -447,134 +597,93 @@ def generate_computax_pdf(profile, data, res_selected, res_other, fy_str, itr_fo
 
     pdf.ln(3)
 
-    # --- 4. SLAB-WISE TAX BREAKDOWN BOX ---
+    # --- 4. SLAB-WISE BREAKDOWN ---
     pdf.set_font("Helvetica", "B", 8.5)
     pdf.cell(0, 5, f"Tax calculation on Normal Income of Rs. {fmt_inr(res_selected['normal_income'])}/-", ln=1)
     pdf.set_font("Helvetica", "", 8)
-    pdf.cell(0, 4.5, f"Exemption Limit : {fmt_inr(res_selected['exemption_limit'])}", ln=1)
+    pdf.cell(0, 4.5, f"Exemption Limit : {fmt_inr(res_selected['exemption_limit'])} (Age: {res_selected.get('age', 35)} yrs)", ln=1)
     if res_selected["slab_breakdown"]:
         for sb in res_selected["slab_breakdown"]:
-            line_txt = (
-                f"Tax on {fmt_inr(sb['from'])} to {fmt_inr(sb['to'])} = "
-                f"{fmt_inr(sb['amount'])} @ {sb['rate']}% = {fmt_inr(sb['tax'])}"
-            )
-            pdf.cell(0, 4.5, line_txt, ln=1)
+            pdf.cell(0, 4.5, f"Tax on {fmt_inr(sb['from'])} to {fmt_inr(sb['to'])} = {fmt_inr(sb['amount'])} @ {sb['rate']}% = {fmt_inr(sb['tax'])}", ln=1)
     else:
         pdf.cell(0, 4.5, "Total Normal Income is within basic exemption limit. Tax = 0", ln=1)
     pdf.set_font("Helvetica", "B", 8)
     pdf.cell(0, 5, f"Total Normal Tax = {fmt_inr(res_selected['normal_tax'])}", ln=1)
-
-    # Regime Comparison Note
-    diff = res_other["total_tax_liability"] - res_selected["total_tax_liability"]
-    pdf.set_font("Helvetica", "I", 8)
-    pdf.cell(
-        0, 5,
-        f"Note: Alternate ({res_other['regime']} Regime) Total Tax Liability = Rs. {fmt_inr(res_other['total_tax_liability'])} "
-        f"(Difference: Rs. {fmt_inr(abs(diff))})",
-        ln=1
-    )
     pdf.ln(2)
 
-    # --- 5. SECTION 44AD SCHEDULE (if applicable) ---
-    if data.get("is_44ad") and (data.get("turn_digital", 0) > 0 or data.get("turn_cash", 0) > 0):
-        t_dig = clean_num(data.get("turn_digital", 0))
-        t_cash = clean_num(data.get("turn_cash", 0))
-        t_tot = t_dig + t_cash
-        deem_dig = round(t_dig * 0.06, 2)
-        deem_cash = round(t_cash * 0.08, 2)
-        np_decl = clean_num(data.get("business_profit", 0))
-        np_pct = (np_decl / t_tot * 100.0) if t_tot > 0 else 0
-
-        pdf.set_font("Helvetica", "B", 8.5)
-        pdf.cell(0, 6, "Income Declared u/s 44AD - Income From Business", border="T", ln=1)
-        pdf.set_font("Helvetica", "", 8)
-        rows_44ad = [
-            ("Gross Receipts / Turnover (Digital / Banking Mode)", f"{t_dig:,.2f}", ""),
-            ("Gross Receipts / Turnover (Cash Mode)", f"{t_cash:,.2f}", ""),
-            ("Gross Receipts / Turnover (Total)", f"{t_tot:,.2f}", ""),
-            ("Deemed Profit (Digital Mode @ 6.00%)", f"{deem_dig:,.2f}", "6.00%"),
-            ("Deemed Profit (Cash Mode @ 8.00%)", f"{deem_cash:,.2f}", "8.00%"),
-            ("Net Profit Declared", f"{np_decl:,.2f}", f"{np_pct:.2f}%"),
-        ]
-        for lbl, v1, v2 in rows_44ad:
-            pdf.cell(110, 4.5, lbl)
-            pdf.cell(45, 4.5, v1, align="R")
-            pdf.cell(35, 4.5, v2, align="R", ln=1)
+    # --- 5. BALANCE SHEET & P&L ANNEXURE (if filled) ---
+    bs = data.get("bs_pl", {})
+    if bs and (clean_num(bs.get("tot_assets")) > 0 or clean_num(bs.get("sales")) > 0):
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.cell(190, 7, f"TRADING, PROFIT & LOSS ACCOUNT AND BALANCE SHEET (FY {fy_str})", border=1, ln=1, align="C", fill=True)
         pdf.ln(2)
 
-    # --- 6. ANNEXURES: BANK INTEREST, CHALLANS, GST, TIS ---
-    bank_int_list = data.get("bank_int_list", [])
-    if bank_int_list:
-        pdf.set_font("Helvetica", "B", 8.5)
-        pdf.cell(0, 6, "Details of Interest From Bank (Annexure)", border="T", ln=1)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(20, 5, "S.NO.", border=1, align="C")
-        pdf.cell(130, 5, "PARTICULARS (BANK NAME)", border=1)
-        pdf.cell(40, 5, "AMOUNT (Rs.)", border=1, align="R", ln=1)
-        pdf.set_font("Helvetica", "", 8)
-        tot_bi = 0
-        for idx, item in enumerate(bank_int_list, 1):
-            amt = clean_num(item.get("amount", 0))
-            tot_bi += amt
-            pdf.cell(20, 5, str(idx), border=1, align="C")
-            pdf.cell(130, 5, safe_txt(item.get("bank", "")), border=1)
-            pdf.cell(40, 5, fmt_inr(amt), border=1, align="R", ln=1)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(150, 5, "TOTAL", border=1, align="R")
-        pdf.cell(40, 5, fmt_inr(tot_bi), border=1, align="R", ln=1)
-        pdf.ln(2)
+        if clean_num(bs.get("sales")) > 0 or clean_num(bs.get("purchases")) > 0:
+            pdf.set_font("Helvetica", "B", 8.5)
+            pdf.cell(0, 6, "Trading & Profit & Loss Summary", ln=1)
+            pl_rows = [
+                ("Sales / Gross Receipts", fmt_inr(bs.get("sales", 0))),
+                ("Closing Stock", fmt_inr(bs.get("closing_stock", 0))),
+                ("Less: Opening Stock", fmt_inr(bs.get("opening_stock", 0))),
+                ("Less: Purchases", fmt_inr(bs.get("purchases", 0))),
+                ("Less: Direct Expenses", fmt_inr(bs.get("direct_exp", 0))),
+                ("Gross Profit", fmt_inr(bs.get("gross_profit", 0))),
+                ("Add: Other Business Income", fmt_inr(bs.get("other_biz_inc", 0))),
+                ("Less: Indirect Expenses (Rent, Salary, Admin, etc.)", fmt_inr(bs.get("indirect_exp", 0))),
+                ("Less: Depreciation", fmt_inr(bs.get("depreciation", 0))),
+                ("Net Profit", fmt_inr(bs.get("net_profit", 0))),
+            ]
+            pdf.set_font("Helvetica", "", 8)
+            for lbl, val in pl_rows:
+                is_b = lbl in ("Gross Profit", "Net Profit")
+                pdf.set_font("Helvetica", "B" if is_b else "", 8)
+                pdf.cell(140, 5, lbl, border=1)
+                pdf.cell(50, 5, val, border=1, align="R", ln=1)
+            pdf.ln(3)
 
-    challan_list = data.get("challan_list", [])
-    if challan_list:
-        pdf.set_font("Helvetica", "B", 8.5)
-        pdf.cell(0, 6, "Prepaid Taxes (Advance Tax / Self Assessment Tax / TDS)", border="T", ln=1)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(15, 5, "Sr.", border=1, align="C")
-        pdf.cell(30, 5, "BSR Code", border=1, align="C")
-        pdf.cell(30, 5, "Date", border=1, align="C")
-        pdf.cell(35, 5, "Challan No", border=1, align="C")
-        pdf.cell(45, 5, "Bank / Type", border=1)
-        pdf.cell(35, 5, "Amount", border=1, align="R", ln=1)
-        pdf.set_font("Helvetica", "", 8)
-        tot_ch = 0
-        for idx, ch in enumerate(challan_list, 1):
-            amt = clean_num(ch.get("amount", 0))
-            tot_ch += amt
-            pdf.cell(15, 5, str(idx), border=1, align="C")
-            pdf.cell(30, 5, safe_txt(ch.get("bsr", "")), border=1, align="C")
-            pdf.cell(30, 5, safe_txt(ch.get("date", "")), border=1, align="C")
-            pdf.cell(35, 5, safe_txt(ch.get("challan_no", "")), border=1, align="C")
-            pdf.cell(45, 5, safe_txt(ch.get("bank", ""))[:24], border=1)
-            pdf.cell(35, 5, fmt_inr(amt), border=1, align="R", ln=1)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(155, 5, "TOTAL", border=1, align="R")
-        pdf.cell(35, 5, fmt_inr(tot_ch), border=1, align="R", ln=1)
-        pdf.ln(2)
+        if clean_num(bs.get("tot_assets")) > 0 or clean_num(bs.get("tot_liab")) > 0:
+            pdf.set_font("Helvetica", "B", 8.5)
+            pdf.cell(0, 6, "Balance Sheet / Financial Particulars as on 31st March", ln=1)
+            pdf.set_font("Helvetica", "B", 8)
+            pdf.cell(65, 5, "LIABILITIES", border=1)
+            pdf.cell(30, 5, "AMOUNT", border=1, align="R")
+            pdf.cell(65, 5, "ASSETS", border=1)
+            pdf.cell(30, 5, "AMOUNT", border=1, align="R", ln=1)
 
-    tis_list = data.get("tis_list", [])
-    if tis_list:
-        pdf.set_font("Helvetica", "B", 8.5)
-        pdf.cell(0, 6, "Details of Taxpayer Information Summary (TIS) Reconciliation", border="T", ln=1)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(12, 5, "S.No", border=1, align="C")
-        pdf.cell(78, 5, "INFORMATION CATEGORY", border=1)
-        pdf.cell(35, 5, "TIS VALUE", border=1, align="R")
-        pdf.cell(35, 5, "AS PER COMP.", border=1, align="R")
-        pdf.cell(30, 5, "DIFFERENCE", border=1, align="R", ln=1)
-        pdf.set_font("Helvetica", "", 8)
-        for idx, t in enumerate(tis_list, 1):
-            tv = clean_num(t.get("tis_val", 0))
-            cv = clean_num(t.get("comp_val", 0))
-            diff_v = tv - cv
-            pdf.cell(12, 5, str(idx), border=1, align="C")
-            pdf.cell(78, 5, safe_txt(t.get("category", ""))[:42], border=1)
-            pdf.cell(35, 5, fmt_inr(tv), border=1, align="R")
-            pdf.cell(35, 5, fmt_inr(cv), border=1, align="R")
-            pdf.cell(30, 5, "NIL" if diff_v == 0 else fmt_inr(diff_v), border=1, align="R", ln=1)
-        pdf.ln(3)
+            liab_items = [
+                ("Proprietor Capital", bs.get("capital", 0)),
+                ("Secured Loans", bs.get("secured_loans", 0)),
+                ("Unsecured Loans", bs.get("unsecured_loans", 0)),
+                ("Sundry Creditors", bs.get("creditors", 0)),
+                ("Advances / Other Liabilities", bs.get("other_liab", 0)),
+            ]
+            asset_items = [
+                ("Fixed Assets (Net)", bs.get("fixed_assets", 0)),
+                ("Investments (MF / Shares / FD)", bs.get("investments", 0)),
+                ("Closing Stock / Inventories", bs.get("closing_stock", 0)),
+                ("Sundry Debtors", bs.get("debtors", 0)),
+                ("Cash & Bank Balance", clean_num(bs.get("cash_in_hand", 0)) + clean_num(bs.get("bank_bal", 0))),
+                ("Loans, Advances & Other Assets", bs.get("other_assets", 0)),
+            ]
+            pdf.set_font("Helvetica", "", 8)
+            max_len = max(len(liab_items), len(asset_items))
+            for i in range(max_len):
+                l_lbl, l_val = liab_items[i] if i < len(liab_items) else ("", "")
+                a_lbl, a_val = asset_items[i] if i < len(asset_items) else ("", "")
+                pdf.cell(65, 5, l_lbl, border=1)
+                pdf.cell(30, 5, fmt_inr(l_val) if l_lbl else "", border=1, align="R")
+                pdf.cell(65, 5, a_lbl, border=1)
+                pdf.cell(30, 5, fmt_inr(a_val) if a_lbl else "", border=1, align="R", ln=1)
 
-    # --- 7. SIGNATURE BLOCK ---
-    pdf.ln(6)
+            pdf.set_font("Helvetica", "B", 8)
+            pdf.cell(65, 5, "TOTAL LIABILITIES", border=1)
+            pdf.cell(30, 5, fmt_inr(bs.get("tot_liab", 0)), border=1, align="R")
+            pdf.cell(65, 5, "TOTAL ASSETS", border=1)
+            pdf.cell(30, 5, fmt_inr(bs.get("tot_assets", 0)), border=1, align="R", ln=1)
+
+    # --- 6. SIGNATURE BLOCK ---
+    pdf.ln(8)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.cell(95, 5, f"Date: {datetime.now().strftime('%d.%m.%Y')}", align="L")
     pdf.set_font("Helvetica", "B", 8.5)
