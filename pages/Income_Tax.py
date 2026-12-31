@@ -68,7 +68,6 @@ def save_client_to_sheet(row_dict):
 
 
 def get_prev_year_record(df, pan_str, current_fy):
-    """Fetch latest previous year record for the given PAN from ITR_Clients."""
     if df.empty or not pan_str:
         return None
     pan_col = "PAN" if "PAN" in df.columns else None
@@ -161,7 +160,7 @@ with tab1:
     c1, c2 = st.columns(2)
     with c1:
         has_biz = st.checkbox("Business ya Profession se income hai?")
-        is_presumptive = st.checkbox("Presumptive Tax (44AD / 44ADA) opt karna hai?", disabled=not has_biz)
+        is_presumptive = st.checkbox("Presumptive Tax (44AD / 44ADA / 44AE) opt karna hai?", disabled=not has_biz)
         has_cg = st.checkbox("Share Market / Mutual Fund / Property (Capital Gains) hai?")
     with c2:
         multi_hp = st.checkbox("2 se zyada Ghar (House Property) hain?")
@@ -170,10 +169,10 @@ with tab1:
 
     if has_biz and not is_presumptive:
         rec_itr = "ITR-3"
-        reason = "Regular Business/Profession (Books of Accounts / F&O / Audit) ke liye ITR-3 applicable hai."
+        reason = "Regular Business/Profession (Books of Accounts / F&O / Intraday / Audit) ke liye ITR-3 applicable hai."
     elif has_biz and is_presumptive and not has_cg and not multi_hp and not above_50l and not is_dir:
         rec_itr = "ITR-4 (Sugam)"
-        reason = "Presumptive Business (44AD / 44ADA) aur 50 Lakh tak total income ke liye ITR-4 sahi hai."
+        reason = "Presumptive Business (44AD / 44ADA / 44AE) aur 50 Lakh tak total income ke liye ITR-4 sahi hai."
     elif has_biz:
         rec_itr = "ITR-3"
         reason = "Business income ke saath Capital Gains / >50 Lakh income hone par ITR-3 lagega."
@@ -260,7 +259,6 @@ with tab3:
 
 # ==================== TAB 2: COMPUTAX ENTRY & LIVE COMPARISON ====================
 with tab2:
-    # Top Bar: Select Party (Just like CompuTax) + FY + Regime + Form
     party_options = ["-- New Client --"]
     party_map = {}
     if not clients_df.empty and "PAN" in clients_df.columns:
@@ -293,7 +291,6 @@ with tab2:
 
     loaded_pan, loaded_name = party_map.get(sel_party, ("", ""))
 
-    # CompuTax Split Screen: Left = Entry | Right = Live Current vs Prev Year Comparison
     left_col, right_col = st.columns([1.35, 1.0], gap="medium")
 
     with left_col:
@@ -331,17 +328,79 @@ with tab2:
             hp_muni_tax = hp2.number_input("Municipal Tax", min_value=0.0, value=0.0, step=500.0)
             hp_interest = hp3.number_input("Loan Interest 24(b)", min_value=0.0, value=0.0, step=1000.0)
 
-        is_44ad = st.checkbox("3. Business Income u/s 44AD (Presumptive)", value=True)
+        # --- 3. BUSINESS / PROFESSION (44AD / 44ADA / 44AE / Regular) ---
+        biz_mode = st.selectbox(
+            "3. Business / Profession Mode",
+            [
+                "44AD - Presumptive Business (6% / 8%)",
+                "44ADA - Presumptive Profession (50%)",
+                "44AE - Transport / Goods Carriage",
+                "Regular Books (Synced from Tab 3 P&L)",
+                "No Business Income"
+            ]
+        )
+
         pl_np = max(0.0, float(st.session_state.get("bs_pl_data", {}).get("net_profit", 0.0)))
-        if is_44ad:
+        turn_digital = turn_cash = ada_digital = ada_cash = 0.0
+        ada_code = "16002"
+        ae_vehicles = []
+        is_44ad = False
+        biz_type = "NONE"
+
+        if biz_mode.startswith("44AD "):
+            biz_type = "44AD"
+            is_44ad = True
             t1, t2, t3 = st.columns(3)
             turn_digital = t1.number_input("Digital Turnover (6%)", min_value=0.0, value=0.0, step=10000.0)
             turn_cash = t2.number_input("Cash Turnover (8%)", min_value=0.0, value=0.0, step=10000.0)
             min_44ad = round(turn_digital * 0.06 + turn_cash * 0.08)
-            business_profit = t3.number_input("Business Profit Declared", min_value=0.0, value=float(max(min_44ad, pl_np)), step=1000.0)
-        else:
-            turn_digital, turn_cash = 0.0, 0.0
+            business_profit = t3.number_input("44AD Profit Declared", min_value=0.0, value=float(max(min_44ad, pl_np)), step=1000.0)
+        elif biz_mode.startswith("44ADA"):
+            biz_type = "44ADA"
+            is_44ad = True  # Same 15 March 234C single installment rule applies u/s 211(1)(b)
+            a1, a2, a3 = st.columns(3)
+            ada_digital = a1.number_input("44ADA Digital Receipts", min_value=0.0, value=0.0, step=10000.0)
+            ada_cash = a2.number_input("44ADA Cash Receipts", min_value=0.0, value=0.0, step=10000.0)
+            min_ada = round((ada_digital + ada_cash) * 0.50)
+            business_profit = a3.number_input("44ADA Profit (Min 50%)", min_value=0.0, value=float(min_ada), step=1000.0)
+            ada_code = st.selectbox(
+                "Profession Code (44ADA)",
+                ["16002 - Accounting / Auditing", "16001 - Legal Profession", "16003 - Tax Consultancy",
+                 "16019_1 - Medical Profession", "14001 - Software Development", "16005 - Engineering / Tech"]
+            ).split(" - ")[0]
+        elif biz_mode.startswith("44AE"):
+            biz_type = "44AE"
+            is_44ad = False
+            st.caption("44AE Auto Rule: >12 Ton = Rs. 1,000/ton/month | <=12 Ton = Rs. 7,500/month (Max 10 Vehicles)")
+            ae_df = st.data_editor(
+                pd.DataFrame([{"reg_no": "", "status": "OWN", "tonnage": 10, "months": 12, "income": 90000}]),
+                num_rows="dynamic",
+                key="ae_editor",
+                use_container_width=True
+            )
+            auto_ae_total = 0.0
+            for row in ae_df.to_dict("records"):
+                reg = str(row.get("reg_no", "")).strip()
+                if reg:
+                    ton = clean_num(row.get("tonnage", 0))
+                    mth = max(1, min(12, clean_num(row.get("months", 12))))
+                    min_v = (ton * 1000 * mth) if ton > 12 else (7500 * mth)
+                    decl_v = max(min_v, clean_num(row.get("income", min_v)))
+                    auto_ae_total += decl_v
+                    ae_vehicles.append({
+                        "reg_no": reg, "status": row.get("status", "OWN"),
+                        "tonnage": ton, "months": mth, "income": decl_v
+                    })
+            business_profit = st.number_input(
+                "Total 44AE Presumptive Income (Auto-Calculated)",
+                min_value=0.0, value=float(auto_ae_total), step=1000.0
+            )
+        elif biz_mode.startswith("Regular"):
+            biz_type = "REGULAR"
             business_profit = st.number_input("3. Business Net Profit (Synced from Tab 3)", min_value=0.0, value=pl_np, step=1000.0)
+        else:
+            biz_type = "NONE"
+            business_profit = 0.0
 
         cg1, cg2 = st.columns(2)
         stcg_111a = cg1.number_input("4a. STCG u/s 111A (20%)", min_value=0.0, value=0.0, step=1000.0)
@@ -389,8 +448,10 @@ with tab2:
     challan_list = [r for r in ch_df.to_dict("records") if clean_num(r.get("amount")) > 0]
     live_data = {
         "gross_salary": gross_salary, "hp_rent": hp_rent, "hp_muni_tax": hp_muni_tax,
-        "hp_interest": hp_interest, "is_44ad": is_44ad, "turn_digital": turn_digital,
-        "turn_cash": turn_cash, "business_profit": business_profit,
+        "hp_interest": hp_interest, "is_44ad": is_44ad, "biz_type": biz_type,
+        "turn_digital": turn_digital, "turn_cash": turn_cash,
+        "ada_digital": ada_digital, "ada_cash": ada_cash, "ada_code": ada_code,
+        "ae_vehicles": ae_vehicles, "business_profit": business_profit,
         "stcg_111a": stcg_111a, "ltcg_112a": ltcg_112a,
         "savings_int": savings_int, "fd_int": fd_int, "dividend": dividend,
         "other_sources": other_sources,
@@ -449,14 +510,13 @@ with tab2:
         if not prev_rec and pan:
             st.caption("Is PAN ka koi pichle saal ka record `ITR_Clients` sheet mein nahi mila.")
 
-        # Action Buttons (CompuTax Right Panel Style)
         if st.button("Save to Sheet, Generate PDF & Prepare JSON", type="primary", use_container_width=True):
             if not name or not pan:
                 st.error("Kripya Client Name aur PAN zaroor bharein.")
             else:
                 final_itr = itr_sel
                 if business_profit > 0 and final_itr == "ITR-1 (Sahaj)":
-                    final_itr = "ITR-4 (Sugam)" if is_44ad else "ITR-3"
+                    final_itr = "ITR-4 (Sugam)" if biz_type in ("44AD", "44ADA", "44AE") else "ITR-3"
 
                 profile = {
                     "name": name, "pan": pan, "father_name": father_name, "dob": dob,
