@@ -6,3 +6,4 @@ numpy
 fpdf2
 gspread
 google-auth
+broker_parser.py
